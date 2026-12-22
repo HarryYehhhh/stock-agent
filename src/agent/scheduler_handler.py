@@ -31,7 +31,7 @@ targets instead of a single invocation:
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from aws_lambda_powertools import Logger
 
@@ -40,6 +40,7 @@ from agent.db.backend import get_backend
 from agent.market_summary import push_daily_summary, refresh_news
 from agent.prompts import COMPANY_PROMPT_TEMPLATE
 from agent.telegram_client import send_message
+from agent.time_utils import taipei_today, to_taipei_date
 from agent.tools.earnings import get_earnings_calendar
 from agent.tools.news import get_stock_news
 
@@ -52,7 +53,7 @@ MAX_DATA_AGE_HOURS = 24
 def sync_earnings() -> list[str]:
     """Cron entry: refresh upcoming earnings for all active subscribers'
     watchlist symbols into the sqlite cache. Returns symbols that failed."""
-    today = date.today()
+    today = taipei_today()
     date_to = (today + timedelta(days=SYNC_DAYS)).isoformat()
     failed = []
     backend = get_backend()
@@ -117,12 +118,16 @@ def _fetch_company_news_context(symbol: str, max_items: int = 3) -> str:
         summary = (it.get("summary") or "").strip()
         if not headline:
             continue
+        pub_date = to_taipei_date(it.get("published_at"))
+        if pub_date is None:
+            pub_date = to_taipei_date(it.get("datetime"))
+        date_prefix = f"[{pub_date}] " if pub_date else ""
         if len(summary) > 150:
             summary = summary[:147] + "..."
         if summary:
-            lines.append(f"- {headline}: {summary}")
+            lines.append(f"- {date_prefix}{headline}: {summary}")
         else:
-            lines.append(f"- {headline}")
+            lines.append(f"- {date_prefix}{headline}")
 
     return "\n".join(lines) if lines else "（近期無相關新聞）"
 
@@ -214,7 +219,7 @@ def _notify_local(target_date: str) -> None:
 
 
 def _run() -> None:
-    target_date = date.today().isoformat()
+    target_date = taipei_today().isoformat()
     _notify_local(target_date)
 
 

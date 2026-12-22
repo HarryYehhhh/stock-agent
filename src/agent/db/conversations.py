@@ -34,6 +34,12 @@ def _apply_char_budget(items: list[dict], budget: int = HISTORY_CHAR_BUDGET) -> 
 
 
 def build_messages(chat_id: str) -> list[dict]:
-    """Format DynamoDB rows into message dicts (role + text content)."""
+    """Format stored rows into message dicts (role + text content + optional timestamp)."""
     history = _apply_char_budget(get_history(chat_id))
-    return [{"role": item["role"], "content": item["content"]} for item in history]
+    messages: list[dict] = []
+    for item in history:
+        msg = {"role": item["role"], "content": item["content"]}
+        if item.get("timestamp"):
+            msg["timestamp"] = item["timestamp"]
+        messages.append(msg)
+    return messages

@@ -15,6 +15,11 @@ Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
 <!-- 新條目從這裡開始 -->
 
+## 2026-12-21 — fix-news-freshness — evaluator — ⚠️ Pass with issues
+- 連結：docs/qa-reports/fix-news-freshness.md
+- 驗證：Unit 578/578 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；CLI Smoke pass（`python -m agent.trace list --json` 實測驗證 `published_dates`/`date_range` 與 sanitized `error`）；Integration 14/28 passed、14 blocked by sandbox（`Environment Failure`：`127.0.0.1` TCP connect `Operation not permitted` 且 `BypassSandbox` 授權逾時，Generator 實測 28/28 passed，待 Evaluator 或開發者於非沙盒終端補跑 `tests/test_local_integration.py`）；External Smoke not requested（blocking: false）
+- 備註：修復四層新聞時效漏洞（新增純 stdlib `time_utils.py` 統一採 `Asia/Taipei`；寫入與工具層丟棄無日期與超窗舊聞並依最新排序，回傳 UTC+8 `published_at`；Context 組裝補齊 `[YYYY-MM-DD]` 與歷史對話台灣時間前綴；`days_back=1` 全舊聞警示；強化三大 Prompt 時態校對；`tool_trace` 記錄 `published_dates`/`date_range` 與 sanitized `error`）；DB Schema 與 IaC 零變動。循環次數 1；🔴 0、🟡 2（含沙盒整合測試補跑項目與 `+00:00`→`+08:00` 短期過渡備註）、🟢 3。補跑 `tests/test_local_integration.py` 全綠後可合併。
+
 ## 2026-11-08 — earnings-summary-news-grounding — evaluator — ✅ Pass
 - 連結：docs/qa-reports/earnings-summary-news-grounding.md
 - 驗證：Unit 586/586 passed（`PYTHONPATH=src uv run pytest tests/ -v`）；Integration 27/27 passed（`PYTHONPATH=src uv run pytest tests/test_local_integration.py -v`）；SAM template valid（`sam validate --region ap-northeast-1 --lint`）；External Smoke not requested（blocking: false）

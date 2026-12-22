@@ -532,7 +532,7 @@ def test_generate_summary_days_back_1_user_content_is_byte_for_byte_identical_to
     days_back=1 user_content sent to Groq must stay byte-for-byte identical
     to this baseline (index block + per-stock quote block + news, no
     date-range note)."""
-    from datetime import date as date_cls
+    from agent.time_utils import taipei_today
 
     ms.refresh_news(days_back=1)
     mock_groq.chat.completions.create.return_value = _text_response("摘要內容")
@@ -550,7 +550,7 @@ def test_generate_summary_days_back_1_user_content_is_byte_for_byte_identical_to
     )
     news = ms.select_news(days_back=1)
     expected_user_content = (
-        f"今天日期是 {date_cls.today().isoformat()}。"
+        f"今天日期是 {taipei_today().isoformat()}。"
         f"以下是大盤收盤數據、科技股個股報價與過去 1 天的新聞資料，請產出每日市場摘要：\n\n"
         f"[大盤收盤]\n{index_lines}\n\n"
         f"[科技股個股報價]\n{stock_lines}\n\n"

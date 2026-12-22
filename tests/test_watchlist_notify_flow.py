@@ -16,11 +16,12 @@ from unittest.mock import MagicMock
 
 from agent import processor_handler, scheduler_handler
 from agent.db.watchlist import DEFAULT_WATCHLIST, remove_from_watchlist
+from agent.time_utils import taipei_today
 from agent.tools import _http as tools_http
 
 # `_run()` notifies on earnings releasing within the next 24 hours, keyed by
-# today's (UTC) date — see scheduler_handler._run().
-TARGET_DATE = date.today().isoformat()
+# today's (Asia/Taipei) date — see scheduler_handler._run().
+TARGET_DATE = taipei_today().isoformat()
 
 
 def _process(chat_id: str, text: str) -> None:

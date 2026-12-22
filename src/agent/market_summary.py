@@ -16,8 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta
 
 from aws_lambda_powertools import Logger
 
@@ -27,6 +26,7 @@ from agent.db.backend import get_backend
 from agent.db.subscribers import get_all_active
 from agent.prompts import summary_system_prompt
 from agent.telegram_client import send_message
+from agent.time_utils import NY_TZ, format_taipei_iso, taipei_today, to_taipei_date
 from agent.tools._http import client
 from agent.tools.news import is_headline_relevant, is_high_credibility_source, is_junk_headline
 from agent.tools.quote import get_quote
@@ -78,16 +78,13 @@ def _fetch_tech_news() -> list[dict]:
     return r.json()
 
 
-def _published_at(item: dict) -> str:
-    ts = item.get("datetime")
-    if ts:
-        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
-    return datetime.now(timezone.utc).isoformat()
+def _published_at(item: dict) -> str | None:
+    return format_taipei_iso(item.get("datetime"))
 
 
 def _date_from(days_back: int) -> str:
     days_back = max(1, min(7, days_back))
-    return (date.today() - timedelta(days=days_back)).isoformat()
+    return (taipei_today() - timedelta(days=days_back)).isoformat()
 
 
 def _fetch_market_holidays() -> list[dict]:
@@ -103,7 +100,7 @@ def _ny_today() -> date:
     """Current New York calendar date. Notify time is 10:00 Asia/Taipei,
     i.e. 22:00 the prior US Eastern day — right after that session's close —
     so this identifies the session `_is_trading_day()` should check."""
-    return datetime.now(ZoneInfo("America/New_York")).date()
+    return datetime.now(NY_TZ).date()
 
 
 def _is_trading_day(ny_date: date) -> bool:
@@ -129,7 +126,7 @@ def refresh_news(days_back: int = 1) -> int:
     into the local store. Returns the number of newly inserted rows
     (duplicates by headline are ignored)."""
     date_from = _date_from(days_back)
-    date_to = date.today().isoformat()
+    date_to = taipei_today().isoformat()
 
     items: list[dict] = []
     for symbol in TECH_SYMBOLS:
@@ -145,6 +142,20 @@ def refresh_news(days_back: int = 1) -> int:
             if not is_headline_relevant(symbol, headline):
                 log.info("headline filtered as not about %s: %s", symbol, headline)
                 continue
+            published_at = _published_at(it)
+            if published_at is None:
+                log.info(
+                    "company news dropped due to missing/invalid datetime (%s): %s",
+                    symbol, headline,
+                )
+                continue
+            pub_date = to_taipei_date(published_at)
+            if pub_date is None or pub_date < date_from:
+                log.info(
+                    "company news dropped as older than %s (%s, published_at=%s): %s",
+                    date_from, symbol, published_at, headline,
+                )
+                continue
             source = it.get("source")
             items.append({
                 "category": "big7",
@@ -152,7 +163,7 @@ def refresh_news(days_back: int = 1) -> int:
                 "headline": headline,
                 "summary": (it.get("summary") or "")[:MAX_SUMMARY_CHARS],
                 "url": it.get("url"),
-                "published_at": _published_at(it),
+                "published_at": published_at,
                 "source": source,
                 "high_credibility": is_high_credibility_source(source),
             })
@@ -170,6 +181,17 @@ def refresh_news(days_back: int = 1) -> int:
             continue
         if not _AI_PATTERN.search(f"{headline} {summary}"):
             continue
+        published_at = _published_at(it)
+        if published_at is None:
+            log.info("ai news dropped due to missing/invalid datetime: %s", headline)
+            continue
+        pub_date = to_taipei_date(published_at)
+        if pub_date is None or pub_date < date_from:
+            log.info(
+                "ai news dropped as older than %s (published_at=%s): %s",
+                date_from, published_at, headline,
+            )
+            continue
         source = it.get("source")
         items.append({
             "category": "ai",
@@ -177,7 +199,7 @@ def refresh_news(days_back: int = 1) -> int:
             "headline": headline,
             "summary": summary[:MAX_SUMMARY_CHARS],
             "url": it.get("url"),
-            "published_at": _published_at(it),
+            "published_at": published_at,
             "source": source,
             "high_credibility": is_high_credibility_source(source),
         })
@@ -214,10 +236,14 @@ def select_news(days_back: int = 1) -> dict:
 
 
 def _compute_date_range(news_items: list[dict]) -> str | None:
-    """Actual coverage of the selected news' `published_at` dates, as a
-    single date (e.g. "2026-07-25") or a "from ~ to" range. None if there
+    """Actual coverage of the selected news' `published_at` dates (Asia/Taipei),
+    as a single date (e.g. "2026-07-25") or a "from ~ to" range. None if there
     is no news."""
-    dates = sorted({item["published_at"][:10] for item in news_items if item.get("published_at")})
+    dates = sorted({
+        d
+        for item in news_items
+        if (d := to_taipei_date(item.get("published_at")))
+    })
     if not dates:
         return None
     if dates[0] == dates[-1]:
@@ -277,6 +303,23 @@ def _format_index_block(quotes: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _format_news_item(it: dict) -> list[str]:
+    headline = (it.get("headline") or "").strip()
+    summary = (it.get("summary") or "").strip()
+    pub_date = to_taipei_date(it.get("published_at"))
+    source = (it.get("source") or "").strip()
+    meta_parts = []
+    if pub_date:
+        meta_parts.append(f"[{pub_date}]")
+    if source:
+        meta_parts.append(f"({source})")
+    prefix = f"{' '.join(meta_parts)} " if meta_parts else ""
+    item_lines = [f"- {prefix}標題: {headline}"]
+    if summary:
+        item_lines.append(f"  摘要: {summary}")
+    return item_lines
+
+
 def _format_news_block(news: dict) -> str:
     lines = ["[科技股個股新聞]"]
     by_symbol: dict[str, list[dict]] = {}
@@ -290,11 +333,7 @@ def _format_news_block(news: dict) -> str:
         for sym, items in by_symbol.items():
             lines.append(f"\n### 【{sym} 新聞】")
             for it in items:
-                headline = (it.get("headline") or "").strip()
-                summary = (it.get("summary") or "").strip()
-                lines.append(f"- 標題: {headline}")
-                if summary:
-                    lines.append(f"  摘要: {summary}")
+                lines.extend(_format_news_item(it))
 
     lines.append("\n[AI 產業新聞]")
     ai_items = news.get("ai", [])
@@ -302,11 +341,7 @@ def _format_news_block(news: dict) -> str:
         lines.append("（無 AI 產業新聞）")
     else:
         for it in ai_items:
-            headline = (it.get("headline") or "").strip()
-            summary = (it.get("summary") or "").strip()
-            lines.append(f"- 標題: {headline}")
-            if summary:
-                lines.append(f"  摘要: {summary}")
+            lines.extend(_format_news_item(it))
 
     return "\n".join(lines)
 
@@ -339,7 +374,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
             summary = f"{index_block}\n\n{summary}"
         return {"summary": summary, "news": news, "indexes": indexes, "date_range": date_range}
 
-    summary_date = date.today().isoformat()
+    summary_date = taipei_today().isoformat()
     news_ids = [it["id"] for it in selected_news]
     news_ids_hash = _news_ids_hash(news_ids)
     backend = get_backend()
@@ -368,13 +403,23 @@ def generate_market_summary(days_back: int = 1) -> dict:
         f"- {q['symbol']}: 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
         for q in stock_quotes
     ) or "（個股報價暫時無法取得）"
-    # days_back<=1 keeps the original user_content verbatim (production's
-    # daily cron always calls this with days_back=1 via push_daily_summary
-    # and pushes the result unmodified to subscribers); days_back>1 adds an
-    # explicit coverage note so the model states the actual date range.
+    # days_back<=1 keeps the original user_content verbatim when news are fresh
+    # (production's daily cron always calls this with days_back=1 via
+    # push_daily_summary and pushes the result unmodified to subscribers).
+    # When all selected news are older than summary_date (e.g. sync failure or
+    # delay), explicitly annotate the actual date_range so the model does not
+    # package stale items as today's latest news.
+    latest_news_date = date_range.split(" ~ ")[-1] if date_range else None
     if days_back <= 1:
         period_desc = "每日"
-        coverage_clause = ""
+        if latest_news_date and latest_news_date < summary_date:
+            coverage_clause = (
+                f"（注意：目前資料庫最新新聞日期僅至 {latest_news_date}，"
+                f"實際涵蓋日期：{date_range}，皆早於今日 {summary_date}；"
+                "請在摘要中明確註明實際資料日期，嚴禁將舊聞表述為「本日／今日最新」）"
+            )
+        else:
+            coverage_clause = ""
         index_label = "[大盤收盤]"
     else:
         period_desc = f"過去 {days_back} 天"
@@ -385,7 +430,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
         )
         index_label = "[大盤收盤（當日漲跌）]"
     user_content = (
-        f"今天日期是 {date.today().isoformat()}。"
+        f"今天日期是 {summary_date}。"
         f"以下是大盤收盤數據、科技股個股報價與過去 {days_back} 天的新聞資料{coverage_clause}，"
         f"請產出{period_desc}市場摘要：\n\n"
         f"{index_label}\n{index_lines}\n\n"
@@ -445,7 +490,7 @@ def push_daily_summary(refresh: bool = True) -> None:
         refresh_news(days_back=1)
     result = generate_market_summary(days_back=1)
 
-    summary_date = date.today().isoformat()
+    summary_date = taipei_today().isoformat()
     if not result["news"]["big7"] and not result["news"]["ai"]:
         log.info("no news to summarize, skip push (date=%s)", summary_date)
         return

@@ -15,8 +15,12 @@ def test_save_and_query_history(aws):
 def test_history_isolated_per_chat(aws):
     save_message("c1", "user", "a")
     save_message("c2", "user", "b")
-    assert build_messages("c1") == [{"role": "user", "content": "a"}]
-    assert build_messages("c2") == [{"role": "user", "content": "b"}]
+    c1 = build_messages("c1")
+    c2 = build_messages("c2")
+    assert len(c1) == 1 and c1[0]["role"] == "user" and c1[0]["content"] == "a"
+    assert c1[0]["timestamp"]
+    assert len(c2) == 1 and c2[0]["role"] == "user" and c2[0]["content"] == "b"
+    assert c2[0]["timestamp"]
 
 
 def test_history_char_budget_drops_oldest_messages(aws):
