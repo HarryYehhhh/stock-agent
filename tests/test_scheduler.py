@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent import scheduler_handler
+from agent.time_utils import taipei_today
 
 
 class _Ctx:
@@ -21,8 +22,8 @@ class _Ctx:
 CTX = _Ctx()
 
 # `_run()` notifies on earnings releasing within the next 24 hours, keyed by
-# today's (UTC) date — see scheduler_handler._run().
-TARGET_DATE = date.today().isoformat()
+# today's (Asia/Taipei) date — see scheduler_handler._run().
+TARGET_DATE = taipei_today().isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +181,7 @@ def test_sync_earnings_deletes_stale_rows_when_finnhub_moves_the_date(local_mock
     date to 8/5 — the stale 8/18 row must be cleaned up by sync_earnings()."""
     from agent.db.backend import get_backend
 
-    today = date.today().isoformat()
+    today = taipei_today().isoformat()
     backend = get_backend()
     backend.upsert_earnings_calendar([{"symbol": "AAPL", "date": today}])
 
@@ -229,7 +230,7 @@ def test_run_notifies_for_todays_date_not_tomorrow(monkeypatch):
 
     scheduler_handler._run()
 
-    fake_notify_local.assert_called_once_with(date.today().isoformat())
+    fake_notify_local.assert_called_once_with(taipei_today().isoformat())
 
 
 def test_local_notify_reads_sqlite_only_and_is_idempotent(local_mocks):

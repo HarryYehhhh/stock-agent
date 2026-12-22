@@ -12,15 +12,20 @@ def test_local_history_ordering_limit_and_build_messages(local_store):
     history = get_history("c1", limit=3)
 
     assert [item["content"] for item in history] == ["msg-2", "msg-3", "msg-4"]
-    assert build_messages("c1")[-1] == {"role": "user", "content": "msg-4"}
+    built = build_messages("c1")
+    assert built[-1]["role"] == "user"
+    assert built[-1]["content"] == "msg-4"
+    assert built[-1]["timestamp"]
 
 
 def test_local_history_isolated_per_chat(local_store):
     save_message("c1", "user", "a")
     save_message("c2", "assistant", "b")
 
-    assert build_messages("c1") == [{"role": "user", "content": "a"}]
-    assert build_messages("c2") == [{"role": "assistant", "content": "b"}]
+    c1 = build_messages("c1")
+    c2 = build_messages("c2")
+    assert len(c1) == 1 and c1[0]["role"] == "user" and c1[0]["content"] == "a" and c1[0]["timestamp"]
+    assert len(c2) == 1 and c2[0]["role"] == "assistant" and c2[0]["content"] == "b" and c2[0]["timestamp"]
 
 
 def test_local_subscriber_active_filtering(local_store):

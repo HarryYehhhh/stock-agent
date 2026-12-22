@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import agent.market_summary as market_summary_module
+from agent.time_utils import taipei_now
 from agent.tools import ALL_TOOL_SCHEMAS, TOOL_FUNCTIONS
 from agent.tools import _http as tools_http
 from agent.tools import earnings, knowledge_base_tool, market_summary_tool, news, quote
@@ -249,8 +250,12 @@ def test_get_company_industry_returns_empty_when_missing(mock_http):
 # --- news ---
 
 def test_news_returns_top_5(mock_http):
+    now_ts = int(taipei_now().timestamp())
     mock_http.get.return_value = _resp(
-        [{"headline": f"news {i}", "summary": "...", "url": "u", "datetime": 0, "source": "s"} for i in range(10)]
+        [
+            {"headline": f"news {i}", "summary": "...", "url": "u", "datetime": now_ts - i, "source": "s"}
+            for i in range(10)
+        ]
     )
     out = news.get_stock_news("AAPL", days_back=3)
     assert len(out) == 5
@@ -357,11 +362,12 @@ def test_is_high_credibility_source_handles_missing_source():
 
 
 def test_news_filters_out_junk_headlines(mock_http):
+    now_ts = int(taipei_now().timestamp())
     mock_http.get.return_value = _resp([
-        {"headline": "Apple reports record Q3 revenue", "summary": "...", "url": "u", "datetime": 0, "source": "s"},
-        {"headline": "Stocks to watch this week", "summary": "...", "url": "u", "datetime": 0, "source": "s"},
-        {"headline": "Join us for our free webinar", "summary": "...", "url": "u", "datetime": 0, "source": "s"},
-        {"headline": "Tesla recalls vehicles over defect", "summary": "...", "url": "u", "datetime": 0, "source": "s"},
+        {"headline": "Apple reports record Q3 revenue", "summary": "...", "url": "u", "datetime": now_ts, "source": "s"},
+        {"headline": "Stocks to watch this week", "summary": "...", "url": "u", "datetime": now_ts - 1, "source": "s"},
+        {"headline": "Join us for our free webinar", "summary": "...", "url": "u", "datetime": now_ts - 2, "source": "s"},
+        {"headline": "Tesla recalls vehicles over defect", "summary": "...", "url": "u", "datetime": now_ts - 3, "source": "s"},
     ])
     out = news.get_stock_news("AAPL", days_back=3)
     headlines = [it["headline"] for it in out]
@@ -369,17 +375,22 @@ def test_news_filters_out_junk_headlines(mock_http):
 
 
 def test_news_all_junk_returns_empty(mock_http):
+    now_ts = int(taipei_now().timestamp())
     mock_http.get.return_value = _resp([
-        {"headline": "Join us for our webinar", "summary": "...", "url": "u", "datetime": 0, "source": "s"},
-        {"headline": "Stocks to watch this week", "summary": "...", "url": "u", "datetime": 0, "source": "s"},
+        {"headline": "Join us for our webinar", "summary": "...", "url": "u", "datetime": now_ts, "source": "s"},
+        {"headline": "Stocks to watch this week", "summary": "...", "url": "u", "datetime": now_ts - 1, "source": "s"},
     ])
     out = news.get_stock_news("AAPL", days_back=3)
     assert out == []
 
 
 def test_news_all_real_returns_unfiltered(mock_http):
+    now_ts = int(taipei_now().timestamp())
     mock_http.get.return_value = _resp(
-        [{"headline": f"Company reports event {i}", "summary": "...", "url": "u", "datetime": 0, "source": "s"} for i in range(5)]
+        [
+            {"headline": f"Company reports event {i}", "summary": "...", "url": "u", "datetime": now_ts - i, "source": "s"}
+            for i in range(5)
+        ]
     )
     out = news.get_stock_news("AAPL", days_back=3)
     assert len(out) == 5

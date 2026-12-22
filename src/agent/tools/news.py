@@ -8,9 +8,10 @@ Traditional Chinese in the final response.
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import timedelta
 
 from agent.config import finnhub_api_key
+from agent.time_utils import format_taipei_iso, parse_epoch_seconds, taipei_today
 from agent.tools._http import client
 
 # Marketing/listicle headlines carry no substantive company news (e.g. "join
@@ -140,7 +141,7 @@ NEWS_TOOL = {
 
 def get_stock_news(symbol: str, days_back: int = 7) -> list[dict]:
     days_back = max(1, min(30, days_back))
-    today = date.today()
+    today = taipei_today()
     date_from = (today - timedelta(days=days_back)).isoformat()
     date_to = today.isoformat()
 
@@ -154,14 +155,29 @@ def get_stock_news(symbol: str, days_back: int = 7) -> list[dict]:
         },
     )
     r.raise_for_status()
-    items = [it for it in r.json() if not is_junk_headline(it.get("headline"))]
+    valid_items: list[tuple[float, str, dict]] = []
+    for it in r.json():
+        if is_junk_headline(it.get("headline")):
+            continue
+        raw_dt = it.get("datetime")
+        ts = parse_epoch_seconds(raw_dt)
+        published_at = format_taipei_iso(raw_dt) if ts is not None else None
+        if ts is None or published_at is None:
+            continue
+        pub_date = published_at[:10]
+        if pub_date < date_from or pub_date > date_to:
+            continue
+        valid_items.append((ts, published_at, it))
+
+    valid_items.sort(key=lambda entry: entry[0], reverse=True)
     return [
         {
             "headline": it.get("headline"),
             "summary": it.get("summary"),
             "url": it.get("url"),
             "datetime": it.get("datetime"),
+            "published_at": published_at,
             "source": it.get("source"),
         }
-        for it in items[:5]
+        for _ts, published_at, it in valid_items[:5]
     ]

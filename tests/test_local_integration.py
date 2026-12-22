@@ -16,8 +16,9 @@ from moto import mock_aws
 from agent import local_server, market_summary, processor_handler, scheduler_handler
 from agent.db.backend import get_backend
 from agent.local_server import app
+from agent.time_utils import taipei_now, taipei_today
 from agent.tools import _http as tools_http
-from agent.tools import earnings
+from agent.tools import earnings, news as news_tool
 from agent.webhook_handler import handler as webhook_handler
 from tests.conftest import clear_db_caches
 
@@ -112,8 +113,8 @@ def test_processor_subscribe_and_scheduler_share_local_store(local_store, monkey
     monkeypatch.setattr(processor_handler, "send_message", fake_send)
     monkeypatch.setattr(scheduler_handler, "send_message", fake_send)
     # `_run()` notifies on earnings releasing within the next 24 hours, keyed
-    # by today's (UTC) date — see scheduler_handler._run().
-    today = date.today().isoformat()
+    # by today's (Asia/Taipei) date — see scheduler_handler._run().
+    today = taipei_today().isoformat()
 
     def fake_earnings(*_, symbol):
         # Mimics the real tool: persists fetched rows into the local store.
@@ -205,11 +206,13 @@ def mock_groq_client(monkeypatch):
 
 @pytest.fixture
 def mock_finnhub_news(monkeypatch):
+    now_ts = int(taipei_now().timestamp())
+
     def fake_company_news(symbol, date_from, date_to):
-        return [{"headline": f"{symbol} beats estimates", "summary": "s"}]
+        return [{"headline": f"{symbol} beats estimates", "summary": "s", "datetime": now_ts}]
 
     def fake_tech_news():
-        return [{"headline": "New AI model launched", "summary": ""}]
+        return [{"headline": "New AI model launched", "summary": "", "datetime": now_ts}]
 
     monkeypatch.setattr(market_summary, "_fetch_company_news", fake_company_news)
     monkeypatch.setattr(market_summary, "_fetch_tech_news", fake_tech_news)
@@ -283,7 +286,8 @@ def test_rest_market_summary_skips_groq_when_store_empty(
 class FinnhubStubHandler(BaseHTTPRequestHandler):
     requests: list[dict] = []
     status = 200
-    payload: dict | None = None
+    payload: dict | list | None = None
+    routes: dict | None = None
     raw_body: bytes | None = None
     delay = 0.0
 
@@ -299,7 +303,13 @@ class FinnhubStubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         body = self.__class__.raw_body
         if body is None:
-            body = json.dumps(self.__class__.payload or {}).encode()
+            routes = self.__class__.routes
+            if routes is not None and parsed.path in routes:
+                route_val = routes[parsed.path]
+                payload = route_val(parsed) if callable(route_val) else route_val
+            else:
+                payload = self.__class__.payload if self.__class__.payload is not None else {}
+            body = json.dumps(payload).encode()
         self.wfile.write(body)
 
     def log_message(self, *_):
@@ -311,6 +321,7 @@ def finnhub_stub():
     FinnhubStubHandler.requests = []
     FinnhubStubHandler.status = 200
     FinnhubStubHandler.payload = {}
+    FinnhubStubHandler.routes = None
     FinnhubStubHandler.raw_body = None
     FinnhubStubHandler.delay = 0.0
     server = ThreadingHTTPServer(("127.0.0.1", 0), FinnhubStubHandler)
@@ -622,3 +633,63 @@ def test_rest_earnings_timeout_returns_504_and_does_not_write_sqlite(
     with sqlite3.connect(local_store) as conn:
         count = conn.execute("SELECT COUNT(*) FROM earnings_calendar").fetchone()[0]
     assert count == 0
+
+
+def test_news_freshness_across_finnhub_http_stub_and_sqlite(
+    local_store, finnhub_stub, monkeypatch
+):
+    """End-to-end HTTP + SQLite boundary test for news freshness:
+    - get_stock_news() filters missing/old timestamps, sorts newest-first,
+      and attaches Asia/Taipei ISO8601 `published_at`.
+    - refresh_news() drops missing/old items from both /company-news and /news
+      before persisting to SQLite with +08:00 `published_at`.
+    """
+    base_url, handler = finnhub_stub
+    now_ts = int(taipei_now().timestamp())
+    older_valid_ts = now_ts - 3600
+    stale_ts = now_ts - 20 * 24 * 3600
+
+    def company_news_route(parsed):
+        symbol = (parse_qs(parsed.query).get("symbol") or [""])[0]
+        if symbol != "AAPL":
+            return []
+        return [
+            {"headline": "Apple missing datetime", "summary": "s", "url": "u", "source": "Reuters"},
+            {"headline": "Apple stale story", "summary": "s", "url": "u", "datetime": stale_ts, "source": "Reuters"},
+            {"headline": "Apple older valid story", "summary": "s", "url": "u", "datetime": older_valid_ts, "source": "Reuters"},
+            {"headline": "Apple newest valid story", "summary": "s", "url": "u", "datetime": now_ts, "source": "Reuters"},
+        ]
+
+    handler.routes = {
+        "/company-news": company_news_route,
+        "/news": [
+            {"headline": "Old AI story", "summary": "AI", "url": "u", "datetime": stale_ts, "source": "Bloomberg"},
+            {"headline": "AI missing datetime", "summary": "AI", "url": "u", "source": "Bloomberg"},
+            {"headline": "Fresh AI breakthrough", "summary": "AI", "url": "u", "datetime": now_ts, "source": "Bloomberg"},
+        ],
+    }
+    client = _use_finnhub_stub(monkeypatch, base_url)
+
+    try:
+        items = news_tool.get_stock_news("AAPL", days_back=3)
+        inserted = market_summary.refresh_news(days_back=1)
+    finally:
+        client.close()
+
+    assert [it["headline"] for it in items] == [
+        "Apple newest valid story",
+        "Apple older valid story",
+    ]
+    assert all(it["published_at"].endswith("+08:00") for it in items)
+
+    assert inserted == 3
+    with sqlite3.connect(local_store) as conn:
+        rows = conn.execute(
+            "SELECT headline, published_at FROM news ORDER BY headline"
+        ).fetchall()
+    assert [r[0] for r in rows] == [
+        "Apple newest valid story",
+        "Apple older valid story",
+        "Fresh AI breakthrough",
+    ]
+    assert all(r[1].endswith("+08:00") for r in rows)

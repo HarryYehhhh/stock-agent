@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from functools import lru_cache
 
 from groq import APIStatusError, BadRequestError, Groq
@@ -18,6 +18,7 @@ from agent.db.watchlist import get_watchlist
 from agent.fast_path import extract_ticker, try_fast_answer
 from agent.knowledge.retrieval import EXCEPTIONS_DIR, PLAYBOOKS_DIR, Section, retrieve_scored
 from agent.prompts import SYSTEM_INSTRUCTION, watchlist_context
+from agent.time_utils import format_taipei_datetime, taipei_today, to_taipei_date
 from agent.tools import ALL_TOOL_SCHEMAS, TOOL_FUNCTIONS
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,8 @@ MAX_TOOL_USE_FAILED_RETRIES = 3
 
 # Request trace TTL (ADR-0013): aligned with CONVERSATION_TTL_SECONDS (30 days).
 TRACE_TTL_SECONDS = 30 * 24 * 3600
+TRACE_MAX_PUBLISHED_DATES = 20
+TRACE_MAX_ERROR_CHARS = 300
 
 _TOKEN_RE = re.compile(r"token=[^&\s]+")
 
@@ -171,12 +174,49 @@ def _run_tool(name: str, tool_input: dict) -> dict:
         return {"error": _sanitize_error(str(e)), "tool": name}
 
 
+def _summarize_tool_trace_extras(tool_result: dict, tool_ok: bool) -> dict:
+    """Extract compact observability fields for `tool_trace` without risking
+    DynamoDB item-size bloat."""
+    extras: dict = {}
+    if not tool_ok:
+        sanitized = _sanitize_error(str(tool_result.get("error") or ""))
+        if len(sanitized) > TRACE_MAX_ERROR_CHARS:
+            sanitized = sanitized[: TRACE_MAX_ERROR_CHARS - 3] + "..."
+        extras["error"] = sanitized
+        return extras
+
+    date_range = tool_result.get("date_range")
+    if isinstance(date_range, str) and date_range:
+        extras["date_range"] = date_range
+
+    result_list = tool_result.get("result")
+    if isinstance(result_list, list):
+        dates = sorted({
+            d
+            for item in result_list
+            if isinstance(item, dict)
+            and (d := to_taipei_date(item.get("published_at")))
+        })
+        if dates:
+            extras["published_dates"] = dates[:TRACE_MAX_PUBLISHED_DATES]
+    return extras
+
+
 def _build_history_messages(history: list[dict]) -> list[dict]:
-    """Map stored chat history to Groq chat messages (user/assistant roles)."""
+    """Map stored chat history to Groq chat messages (user/assistant roles).
+
+    When a stored message includes a `timestamp`, prepend its Asia/Taipei
+    `[YYYY-MM-DD HH:MM]` context so the model can tell when prior turns took
+    place. Messages without `timestamp` are passed through unchanged.
+    """
     messages = []
     for msg in history:
         role = "user" if msg["role"] == "user" else "assistant"
-        messages.append({"role": role, "content": msg["content"]})
+        content = msg["content"]
+        ts_label = format_taipei_datetime(msg.get("timestamp"))
+        if ts_label:
+            content = f"[{ts_label}] {content}"
+        messages.append({"role": role, "content": content})
     return messages
 
 
@@ -275,7 +315,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
     messages: list[dict] = [
         {
             "role": "system",
-            "content": f"今天日期是 {date.today().isoformat()}。\n{SYSTEM_INSTRUCTION}",
+            "content": f"今天日期是 {taipei_today().isoformat()}（台灣時間 UTC+8）。\n{SYSTEM_INSTRUCTION}",
         }
     ]
 
@@ -376,7 +416,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
                 tool_started = time.perf_counter()
                 tool_result = _run_tool(tc.function.name, args)
                 tool_ok = "error" not in tool_result
-                tool_trace.append({
+                tool_entry = {
                     "iteration": iterations,
                     "name": tc.function.name,
                     "args": _sanitize_error(json.dumps(args, ensure_ascii=False, default=str)),
@@ -384,7 +424,9 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
                     "result_type": type(tool_result).__name__,
                     "result_size": len(tool_result) if isinstance(tool_result, (list, dict, str)) else None,
                     "ok": tool_ok,
-                })
+                }
+                tool_entry.update(_summarize_tool_trace_extras(tool_result, tool_ok))
+                tool_trace.append(tool_entry)
                 # A known tool raising an internal exception (Finnhub HTTP
                 # failure, IAM/SSM permission error, ...) must not be fed
                 # back into `messages`: llama-3.3-70b has been observed to
