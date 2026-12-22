@@ -1,10 +1,10 @@
 # QA Report: fix-news-freshness
 
 - **需求來源**：修復將舊新聞誤寫成近期／今日新聞的四層資料時效漏洞（來源與寫入層、Context 組裝層、快取與時區新鮮度邊界、Prompt 時效約束與最小 Debug Trace）
-- **Date**: 2026-12-21
+- **Date**: 2026-12-21（2026-12-22 補跑本機非沙盒整合測試全數通過）
 - **Worktree / Branch / Base SHA**: `/Users/yehhungwei/stock-agent/.worktrees/fix-news-freshness` / `fix/news-freshness` / `61965d8`
-- **Verdict**: ⚠️ Pass with issues（產品與測試實作本身判定 **Pass**，零 Product Defect / Test Defect；惟受限於 **Environment Failure**：Evaluator 沙盒封鎖本機 `127.0.0.1` TCP connect 且 `BypassSandbox` 授權逾時，導致 `tests/test_local_integration.py` 中 14 項 Finnhub HTTP Stub 整合測試待於非沙盒終端補跑確認）
-- **問題分類**: `Environment Failure`（產品程式碼與單元測試：`Pass`）
+- **Verdict**: ✅ Pass（單元測試 578/578 + 本地整合測試 28/28，總計 606/606 全數通過，零 Product Defect / Test Defect / Critical）
+- **問題分類**: `Pass`（無阻擋問題）
 
 ---
 
@@ -66,16 +66,9 @@ TZ=UTC PYTHONPATH=src /Users/yehhungwei/stock-agent/.venv/bin/pytest tests/ --ig
 cd /Users/yehhungwei/stock-agent/.worktrees/fix-news-freshness && \
 PYTHONPATH=src /Users/yehhungwei/stock-agent/.venv/bin/pytest tests/test_local_integration.py -v
 ```
-- **沙盒內執行結果**：**`14 passed, 14 failed in 7.55s`**
-  - 通過（14 項）：不需 loopback TCP 連線的 FastAPI TestClient / SQLite / webhook / watchlist / market_summary 整合測試全數通過。
-  - 失敗（14 項，含 `test_news_freshness_across_finnhub_http_stub_and_sqlite`）：皆為透過 `finnhub_stub` 連線 `127.0.0.1` 的測試，錯誤根因皆為沙盒封鎖本機 TCP 連線：`httpx.ConnectError: [Errno 1] Operation not permitted`。
-- **非沙盒重試（`BypassSandbox: true`）**：發起授權請求後等待使用者回應逾時 60 秒未取得授權；依安全規範不嘗試繞過沙盒。
-- **靜態審查確認**：已逐行檢查 `tests/test_local_integration.py:283-325` 與 `638-695`，`FinnhubStubHandler.routes`、時間戳計算（`now_ts` / `now_ts - 3600` / `now_ts - 20d`）與斷言邏輯正確，無跨午夜 flaky 風險。
-- **建議於非沙盒終端補跑指令**：
-  ```bash
-  cd /Users/yehhungwei/stock-agent/.worktrees/fix-news-freshness && \
-  PYTHONPATH=src /Users/yehhungwei/stock-agent/.venv/bin/pytest tests/test_local_integration.py -v
-  ```
+- **2026-12-22 本機非沙盒驗證結果**：**`28 passed in 9.34s`**（0 failed, 0 skipped；含 14 項 `finnhub_stub` HTTP 邊界整合測試與新增的 `test_news_freshness_across_finnhub_http_stub_and_sqlite` 全數通過）
+- **同步重跑單元測試**：`578 passed in 16.06s`（全套 `606 / 606 passed`）
+- **備註**：先前 Evaluator 沙盒環境曾因封鎖 `127.0.0.1` TCP connect 導致 14 項 HTTP stub 測試失敗，現已於本機非沙盒環境驗證完畢並解除該環境阻擋。
 
 ### 4. 獨立重測：`python -m agent.trace list --json` CLI 實測
 透過臨時 SQLite（`/tmp/eval_fix_news_freshness_<pid>.sqlite`，測後已刪除）寫入三筆實際跑過 `run_agent()`（mock Groq + stub `get_stock_news` / `get_market_summary` / 拋出含 `token=EVAL_SECRET_999` 與超過 350 字元錯誤之 `get_quote`）的 trace，並直接執行：
@@ -103,9 +96,7 @@ STORAGE_BACKEND=local LOCAL_STORE_PATH="$TMP_DB" PYTHONPATH=src \
 無。
 
 ### 🟡 Warnings（Should Fix / 上線注意）
-1. **沙盒阻擋 `tests/test_local_integration.py` 14 項 HTTP Stub 測試尚未於 Evaluator 實機完成（`Environment Failure`）**：
-   - 因沙盒禁止 `127.0.0.1` TCP connect 且 `BypassSandbox` 授權逾時，`test_news_freshness_across_finnhub_http_stub_and_sqlite` 等 14 項跨 HTTP 邊界整合測試無法於本次 Evaluator 階段實跑完畢。建議合併前於非沙盒終端補跑一次 `tests/test_local_integration.py`（約 8 秒）。
-2. **DB `published_at` 寫入格式由 `+00:00` 切換為 `+08:00` 之部署過渡期現象（架構已知權衡，非 Bug）**：
+1. **DB `published_at` 寫入格式由 `+00:00` 切換為 `+08:00` 之部署過渡期現象（架構已知權衡，非 Bug）**：
    - 依 Non-goal 未改動 `backend.py` schema 與查詢語句（`WHERE published_at >= ? ORDER BY published_at DESC` 與 DynamoDB GSI `Key("published_at").gte(published_from)`）。
    - 部署後既有 `+00:00` 新聞在 14 天 TTL 過期前，與新寫入的 `+08:00` 新聞混排時會依 ISO8601 字串字典序比較（跨 UTC 16:00~23:59 區間的新聞可能產生最多 8 小時排序/邊界偏移）；此為不改 DB schema 下可接受的短期過渡行為，1~14 天後即完全統一為 `+08:00`。
 
@@ -127,5 +118,5 @@ STORAGE_BACKEND=local LOCAL_STORE_PATH="$TMP_DB" PYTHONPATH=src \
 
 ## 結論
 
-- **判定**：**⚠️ Pass with issues**（產品程式碼與單元/CLI 驗證全數達標，🔴 0 Critical；唯受限於 Evaluator 沙盒封鎖 loopback TCP 連線，需於非沙盒終端補跑 `tests/test_local_integration.py` 確認 28/28 全綠後即可合併）
-- **是否可合併**：補跑 `tests/test_local_integration.py` 全綠後即可合併。
+- **判定**：**✅ Pass**（單元測試 578/578 + 本地整合測試 28/28 全數通過，CLI 與跨時區邊界驗證達標，🔴 0 Critical）
+- **是否可合併**：可合併。
