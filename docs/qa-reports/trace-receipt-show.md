@@ -3,7 +3,7 @@
 - **需求來源**：補齊 Request Trace 收據資料（`reply` 全文截斷、每輪 LLM 耗時/動作/重試錯誤、工具證據與摘要預覽、每日市場摘要 3 條出口路徑 trace）、擴充 SQLite/DynamoDB `reply` 儲存與 `get_trace()` 查詢（含舊版自動遷移與向後相容），以及新增 `python -m agent.trace show` Harbor Receipt 時間線檢視指令
 - **Date**: 2026-12-24
 - **Worktree / Branch / Base SHA**: `/Users/yehhungwei/stock-agent-worktrees/trace-receipt-show` / `feature/trace-receipt-show` / `af1b209`
-- **Verdict**: ✅ Pass（單元測試 598/598 + 本地整合測試 28/28，總計 626/626 全數通過；獨立 CLI Smoke / 舊 DB 遷移 / 資安與 Non-goal 稽核皆通過；零 Product Defect / Test Defect / Critical）
+- **Verdict**: ✅ Pass（Round 2 追補驗收通過：單元測試 600/600 + 本地整合測試 28/28，總計 628/628 全數通過；獨立 CLI Smoke / 舊 DB 遷移 / 資安與 Non-goal 稽核皆通過；零 Product Defect / Test Defect / Critical）
 - **問題分類**: `Pass`（無阻擋問題）
 
 ---
@@ -113,9 +113,30 @@ PYTHONPATH=src /Users/yehhungwei/stock-agent/.venv/bin/pytest tests/test_local_i
 
 ---
 
+## Follow-up Round 2 獨立驗收（`6e9bf08` 之上追加：`llm_ms` 與 `ts (UTC+8)` 對齊）
+
+- **變更範圍**：僅 `src/agent/trace/__main__.py` 與 `tests/test_trace_cli.py`（DB schema、`src/agent/db/backend.py`、`infra/template.yaml` 與 `docs/CHANGELOG.md` 皆 0 變動）。
+
+### 追補需求 Checklist
+
+| 驗收項目 | 狀態 | 檢核證據 |
+|---|---|---|
+| `list` 首欄顯示對齊之台灣時間 `ts (UTC+8)`（`YYYY-MM-DD HH:MM:SS`，移除微秒避免錯位），空值轉 `"-"`、無法解析截斷至 19 字；`--json` 維持原 UTC `ts` 不變 | ✅ | `src/agent/trace/__main__.py:48-57, 81, 91`；單元測試與 `TZ=UTC` subprocess Smoke 實測 `2026-12-23T19:36:39.079196+00:00` → `2026-12-24 03:36:39` 且 `--json` 保留原值 |
+| `list` 新增 `llm_ms` 欄、`show` Header 顯示 `Latency : <total_ms>ms (LLM <llm_ms>ms)`（或 `(LLM -)`）；加總 `usage_by_iteration[].duration_ms`（含重試錯誤輪）、`iterations==0` 顯示 `0`、舊版缺 `duration_ms` 或 `iterations>0` 空 usage 顯示 `"-"`、正確排除 `bool` | ✅ | `src/agent/trace/__main__.py:60-73, 83, 89-90, 109-116`；`test_list_formats_taipei_timestamp_aligned_and_displays_llm_ms` 與 `test_total_llm_ms_and_list_ts_edge_cases` 全過，實測 `1355ms (LLM 1080ms)`、`12ms (LLM 0ms)`、`400ms (LLM -)` |
+
+### Round 2 獨立重跑測試結果
+
+- **單元測試（預設時區）**：**`600 passed in 15.68s`**（0 failed, 0 skipped；新增 2 項 CLI 測試全過）
+- **單元測試（`TZ=UTC`）**：**`600 passed in 15.54s`**（0 failed, 0 skipped）
+- **本地整合測試（`tests/test_local_integration.py`）**：**`28 passed in 9.17s`**（0 failed, 0 skipped）
+- **全套合計**：**`628 / 628 passed`**
+- **獨立 CLI Smoke（`TZ=UTC` + `/tmp/eval_trace_followup_smoke.sqlite3`，測後已刪）**：驗證 `list` 對齊表頭與 `multi-01`（`1080`/`1355`）、`cache-01`（`0`/`12`）、`legacy-01`（`-`/`400`），`list --json` 保留原 UTC 微秒時間戳，以及 `show` Header 三種 `LLM` 呈現格式全數符合預期。
+
+---
+
 ## 結論
 
-- **判定**：**✅ Pass**（單元測試 598/598、整合測試 28/28、獨立 CLI Smoke 與舊 DB 遷移全數通過，🔴 0 Critical）
+- **判定**：**✅ Pass**（Round 2 追補完成：單元測試 600/600、整合測試 28/28、總計 628/628、獨立 CLI Smoke 與舊 DB 遷移全數通過，🔴 0 Critical）
 - **是否可合併**：可合併。
 
 ---
@@ -125,6 +146,6 @@ PYTHONPATH=src /Users/yehhungwei/stock-agent/.venv/bin/pytest tests/test_local_i
 ```markdown
 ## 2026-12-24 — trace-receipt-show — evaluator — ✅ Pass
 - 連結：docs/qa-reports/trace-receipt-show.md
-- 驗證：Unit 598/598 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 626/626 passed）；CLI Smoke pass（獨立實測舊 SQLite DB 自動遷移 `reply` 欄位、`list`、`show <trace_id>`、`show --latest`、`--chat-id __market_summary__`、`--json`、token 遮罩與錯誤退出碼 1/2）；External Smoke not requested（blocking: false）
-- 備註：實作完整 Request Trace 收據與 `python -m agent.trace show`（`agent.py` 補齊 `reply` 截斷至 4000 字、每輪 LLM 耗時/動作/錯誤事件、`evidence_preview` 與 `summary_preview`；`market_summary.py` 3 條出口路徑寫入 `__market_summary__` trace；SQLite 自動遷移 `reply` 欄位並於雙後端實作 `get_trace()`，DynamoDB 複用 `trace-time-index` 支援有上限分頁；CLI `list` 顯示 `trace_id` 與訊息預覽，新增 `show` Harbor Receipt 時間線與舊 trace 優雅降級）；`infra/template.yaml` 零變動。循環次數 1；🔴 0、🟡 1（DynamoDB 無 `--chat-id` 查詢受 10 頁上限權衡）、🟢 3。可合併。
+- 驗證：Unit 600/600 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 628/628 passed）；CLI Smoke pass（獨立實測舊 SQLite DB 自動遷移 `reply` 欄位、`list` 對齊台灣時間 `ts (UTC+8)` 與 `llm_ms`、`show <trace_id>` 含 `Latency (LLM ...)`、`show --latest`、`--chat-id __market_summary__`、`--json` 保留原 UTC `ts`、token 遮罩與錯誤退出碼 1/2）；External Smoke not requested（blocking: false）
+- 備註：實作完整 Request Trace 收據與 `python -m agent.trace show`（`agent.py` 補齊 `reply` 截斷至 4000 字、每輪 LLM 耗時/動作/錯誤事件、`evidence_preview` 與 `summary_preview`；`market_summary.py` 3 條出口路徑寫入 `__market_summary__` trace；SQLite 自動遷移 `reply` 欄位並於雙後端實作 `get_trace()`，DynamoDB 複用 `trace-time-index` 支援有上限分頁；CLI `list` 顯示對齊之 `ts (UTC+8)`、`trace_id`、`llm_ms` 與訊息預覽，新增 `show` Harbor Receipt 時間線含 `LLM` 總耗時與舊 trace 優雅降級）；`infra/template.yaml` 零變動。循環次數 2（含 `llm_ms` + `ts (UTC+8)` 追補驗收）；🔴 0、🟡 1（DynamoDB 無 `--chat-id` 查詢受 10 頁上限權衡）、🟢 3。可合併。
 ```

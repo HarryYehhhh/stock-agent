@@ -45,23 +45,56 @@ def _format_taipei_ts(ts: str | None) -> str:
         return format_taipei_datetime(ts) or ts
 
 
+def _format_taipei_list_ts(ts: str | None) -> str:
+    if not ts:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return str(ts)[:19]
+
+
+def _total_llm_ms(trace: dict) -> int | None:
+    entries = trace.get("usage_by_iteration") or []
+    if not entries:
+        return 0 if (trace.get("iterations") or 0) == 0 else None
+    durations = [
+        u["duration_ms"]
+        for u in entries
+        if isinstance(u, dict)
+        and isinstance(u.get("duration_ms"), (int, float))
+        and not isinstance(u.get("duration_ms"), bool)
+    ]
+    if not durations:
+        return None
+    return int(sum(durations))
+
+
 def _print_table(traces: list[dict]) -> None:
     if not traces:
         print("(no traces)")
         return
     header = (
-        f"{'ts':<26} {'trace_id':<14} {'chat_id':<18} {'outcome':<24} "
-        f"{'prompt':>7} {'completion':>10} {'iter':>4} {'#tools':>6} {'total_ms':>9}  user_message"
+        f"{'ts (UTC+8)':<20} {'trace_id':<14} {'chat_id':<18} {'outcome':<24} "
+        f"{'prompt':>7} {'completion':>10} {'iter':>4} {'#tools':>6} "
+        f"{'llm_ms':>7} {'total_ms':>9}  user_message"
     )
     print(header)
     for t in traces:
         usage = t.get("usage") or {}
         preview = _truncate_preview(t.get("user_message"))
+        llm_ms = _total_llm_ms(t)
+        llm_ms_str = str(llm_ms) if llm_ms is not None else "-"
+        ts_str = _format_taipei_list_ts(t.get("ts"))
         print(
-            f"{t.get('ts', ''):<26} {t.get('trace_id', ''):<14} {t.get('chat_id', ''):<18} "
+            f"{ts_str:<20} {t.get('trace_id', ''):<14} {t.get('chat_id', ''):<18} "
             f"{t.get('outcome', ''):<24} "
             f"{usage.get('prompt_tokens', 0):>7} {usage.get('completion_tokens', 0):>10} "
-            f"{t.get('iterations', 0):>4} {len(t.get('tools') or []):>6} {t.get('total_ms', 0):>9}  "
+            f"{t.get('iterations', 0):>4} {len(t.get('tools') or []):>6} "
+            f"{llm_ms_str:>7} {t.get('total_ms', 0):>9}  "
             f"{preview}"
         )
 
@@ -73,12 +106,14 @@ def _format_receipt(trace: dict) -> str:
     total_tok = usage.get("total_tokens", prompt_tok + completion_tok)
     ts = trace.get("ts") or ""
     taipei_ts = _format_taipei_ts(ts)
+    llm_ms = _total_llm_ms(trace)
+    llm_part = f"{llm_ms}ms" if llm_ms is not None else "-"
 
     lines = [
         f"=== Trace Receipt: {trace.get('trace_id', '-')} ===",
         f"Time    : {taipei_ts} (UTC: {ts or '-'})",
         f"Chat    : {trace.get('chat_id', '-')} | Outcome: {trace.get('outcome', '-')} | Model: {trace.get('model') or '-'}",
-        f"Latency : {trace.get('total_ms', 0)}ms | Tokens: {prompt_tok} prompt + {completion_tok} completion = {total_tok} total",
+        f"Latency : {trace.get('total_ms', 0)}ms (LLM {llm_part}) | Tokens: {prompt_tok} prompt + {completion_tok} completion = {total_tok} total",
         "",
         "[User]",
         str(trace.get("user_message") or ""),

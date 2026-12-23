@@ -42,10 +42,99 @@ def test_list_prints_table_for_saved_traces(local_store, capsys):
 
     out = capsys.readouterr().out
     assert exit_code == 0
+    assert "ts (UTC+8)" in out
+    assert "llm_ms" in out
+    assert "2026-07-29 08:00:00" in out
     assert "abc" in out
     assert "111" in out
     assert "completed" in out
     assert "AAPL 財報什麼時候" in out
+
+
+def test_list_formats_taipei_timestamp_aligned_and_displays_llm_ms(local_store, capsys):
+    backend = get_backend()
+    # 1. Multi-iteration trace with microseconds in UTC ts (2026-12-23T19:36:39.079196+00:00 -> 2026-12-24 03:36:39)
+    #    LLM durations: 420 + 150 (retry error) + 510 = 1080ms
+    backend.save_trace(
+        _rich_trace(
+            trace_id="rich-ms",
+            chat_id="111",
+            ts="2026-12-23T19:36:39.079196+00:00",
+        )
+    )
+    # 2. Zero-iteration trace (cache_hit / fast_path / no_news) -> llm_ms = 0
+    backend.save_trace(
+        {
+            "chat_id": "__market_summary__",
+            "ts": "2026-12-23T18:00:00.123456+00:00",
+            "trace_id": "zero-iter",
+            "user_message": "market_summary(days_back=1)",
+            "fast_path": False,
+            "playbook_hits": [],
+            "history_msg_count": 0,
+            "history_char_count": 0,
+            "tools": [],
+            "iterations": 0,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "usage_by_iteration": [],
+            "total_ms": 15,
+            "outcome": "cache_hit",
+            "reply": "cached",
+            "reply_char_count": 6,
+            "model": "openai/gpt-oss-120b",
+            "ttl": 1234567890,
+            "bucket": "trace",
+        }
+    )
+    # 3. Legacy trace with iterations=1 but no duration_ms -> llm_ms = "-"
+    backend.save_trace(
+        {
+            "chat_id": "111",
+            "ts": "2026-12-23T17:00:00+00:00",
+            "trace_id": "legacy-ms",
+            "user_message": "legacy query",
+            "fast_path": False,
+            "playbook_hits": [],
+            "history_msg_count": 0,
+            "history_char_count": 0,
+            "tools": [],
+            "iterations": 1,
+            "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+            "usage_by_iteration": [{"prompt": 100, "completion": 30}],
+            "total_ms": 400,
+            "outcome": "completed",
+            "reply_char_count": 20,
+            "model": "openai/gpt-oss-120b",
+            "ttl": 1234567890,
+            "bucket": "trace",
+        }
+    )
+
+    assert _run(["list"]) == 0
+    out = capsys.readouterr().out
+    lines = out.strip().splitlines()
+    assert len(lines) == 4  # header + 3 rows
+    assert "ts (UTC+8)" in lines[0]
+    assert "llm_ms" in lines[0]
+
+    # Row 1: rich-ms (Taipei 2026-12-24 03:36:39, no microseconds, llm_ms=1080)
+    assert lines[1].startswith("2026-12-24 03:36:39  rich-ms")
+    assert ".079196" not in lines[1]
+    assert "1080" in lines[1]
+    assert "1355" in lines[1]
+
+    # Row 2: zero-iter -> llm_ms=0
+    assert lines[2].startswith("2026-12-24 02:00:00  zero-iter")
+    assert "      0        15" in lines[2]
+
+    # Row 3: legacy-ms -> llm_ms="-"
+    assert lines[3].startswith("2026-12-24 01:00:00  legacy-ms")
+    assert "      -       400" in lines[3]
+
+    # --json still preserves raw UTC ISO8601 ts
+    assert _run(["list", "--json"]) == 0
+    records = json.loads(capsys.readouterr().out)
+    assert records[0]["ts"] == "2026-12-23T19:36:39.079196+00:00"
 
 
 def test_list_truncates_multiline_user_message_preview(local_store, capsys):
@@ -236,7 +325,7 @@ def test_show_by_trace_id_renders_harbor_receipt_timeline(local_store, capsys):
     assert "2026-07-29 10:00" in out
     assert "2026-07-29T02:00:00+00:00" in out
     assert "completed" in out
-    assert "1355ms" in out
+    assert "1355ms (LLM 1080ms)" in out
     # User & Route
     assert "AAPL 最近新聞跟股價如何？" in out
     assert "stock-news#個股新聞" in out
@@ -344,6 +433,7 @@ def test_show_legacy_trace_without_reply_degrades_gracefully(local_store, capsys
 
     assert _run(["show", "legacy01"]) == 0
     out = capsys.readouterr().out
+    assert "400ms (LLM -)" in out
     assert "#1 LLM" in out
     assert "100→30 tok" in out
     assert "（舊版 trace 未記錄回覆全文，reply_char_count=77）" in out
@@ -375,3 +465,33 @@ def test_show_error_cases_return_nonzero(local_store, capsys):
     # Both trace_id and --latest -> exit 2
     assert _run(["show", "abc", "--latest"]) == 2
     assert capsys.readouterr().err
+
+
+def test_total_llm_ms_and_list_ts_edge_cases():
+    # Empty usage_by_iteration with iterations=0 -> 0
+    assert trace_main._total_llm_ms({"iterations": 0, "usage_by_iteration": []}) == 0
+    # Empty usage_by_iteration with iterations>0 -> None (legacy)
+    assert trace_main._total_llm_ms({"iterations": 2, "usage_by_iteration": []}) is None
+    # Bool duration_ms ignored, numeric summed
+    assert (
+        trace_main._total_llm_ms(
+            {
+                "iterations": 2,
+                "usage_by_iteration": [
+                    {"duration_ms": True},
+                    {"duration_ms": 250},
+                    {"duration_ms": 125.4},
+                ],
+            }
+        )
+        == 375
+    )
+    # Only bool duration_ms -> None
+    assert (
+        trace_main._total_llm_ms({"iterations": 1, "usage_by_iteration": [{"duration_ms": False}]})
+        is None
+    )
+    # Unparseable / empty ts degrades cleanly
+    assert trace_main._format_taipei_list_ts("") == "-"
+    assert trace_main._format_taipei_list_ts(None) == "-"
+    assert trace_main._format_taipei_list_ts("not-an-iso-timestamp-at-all") == "not-an-iso-timestam"
