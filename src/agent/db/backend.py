@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import boto3
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 from agent.config import (
@@ -40,6 +40,7 @@ COMPANY_SUMMARIES_TTL_SECONDS = 30 * 24 * 3600
 NEWS_TTL_SECONDS = 14 * 24 * 3600
 MARKET_SUMMARY_TTL_SECONDS = 2 * 24 * 3600
 CORRECTIONS_TTL_SECONDS = 90 * 24 * 3600
+MAX_GET_TRACE_PAGES = 10
 DEFAULT_LOCAL_STORE_PATH = ".local/earnings-agent.sqlite3"
 
 
@@ -153,6 +154,10 @@ class StorageBackend(Protocol):
     def list_traces(
         self, chat_id: str | None = None, since: str | None = None, limit: int = 50
     ) -> list[dict]: ...
+
+    def get_trace(
+        self, trace_id: str, chat_id: str | None = None
+    ) -> dict[str, Any] | None: ...
 
     def save_correction(
         self,
@@ -375,12 +380,18 @@ class LocalSQLiteBackend:
                     usage_by_iteration TEXT NOT NULL,
                     total_ms INTEGER NOT NULL,
                     outcome TEXT NOT NULL,
+                    reply TEXT,
                     reply_char_count INTEGER NOT NULL,
                     model TEXT,
                     ttl INTEGER NOT NULL
                 )
                 """
             )
+            traces_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(traces)")
+            }
+            if "reply" not in traces_columns:
+                conn.execute("ALTER TABLE traces ADD COLUMN reply TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_traces_chat_id ON traces (chat_id)"
             )
@@ -918,10 +929,10 @@ class LocalSQLiteBackend:
                 INSERT INTO traces (
                     chat_id, ts, trace_id, user_message, fast_path, playbook_hits,
                     history_msg_count, history_char_count, tools, iterations,
-                    usage, usage_by_iteration, total_ms, outcome, reply_char_count,
-                    model, ttl
+                    usage, usage_by_iteration, total_ms, outcome, reply,
+                    reply_char_count, model, ttl
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trace["chat_id"],
@@ -938,6 +949,7 @@ class LocalSQLiteBackend:
                     json.dumps(trace["usage_by_iteration"], ensure_ascii=False),
                     trace["total_ms"],
                     trace["outcome"],
+                    trace.get("reply"),
                     trace["reply_char_count"],
                     trace.get("model"),
                     trace["ttl"],
@@ -971,6 +983,19 @@ class LocalSQLiteBackend:
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._row_to_trace(row) for row in rows]
+
+    def get_trace(
+        self, trace_id: str, chat_id: str | None = None
+    ) -> dict[str, Any] | None:
+        query = "SELECT * FROM traces WHERE trace_id = ?"
+        params: list[Any] = [trace_id]
+        if chat_id is not None:
+            query += " AND chat_id = ?"
+            params.append(chat_id)
+        query += " ORDER BY ts DESC LIMIT 1"
+        with self._connect() as conn:
+            row = conn.execute(query, params).fetchone()
+        return self._row_to_trace(row) if row else None
 
     def save_correction(
         self,
@@ -1603,29 +1628,30 @@ class DynamoDBBackend:
         # DynamoDB maps/lists) to sidestep float->Decimal conversion for
         # playbook scores and keep list_traces' return shape identical to
         # LocalSQLiteBackend's (both json.loads on read).
-        self._traces.put_item(
-            Item={
-                "chat_id": trace["chat_id"],
-                "sk": f"{trace['ts']}#{trace['trace_id']}",
-                "ts": trace["ts"],
-                "trace_id": trace["trace_id"],
-                "user_message": trace["user_message"],
-                "fast_path": bool(trace["fast_path"]),
-                "playbook_hits": json.dumps(trace["playbook_hits"], ensure_ascii=False),
-                "history_msg_count": trace["history_msg_count"],
-                "history_char_count": trace["history_char_count"],
-                "tools": json.dumps(trace["tools"], ensure_ascii=False),
-                "iterations": trace["iterations"],
-                "usage": json.dumps(trace["usage"], ensure_ascii=False),
-                "usage_by_iteration": json.dumps(trace["usage_by_iteration"], ensure_ascii=False),
-                "total_ms": trace["total_ms"],
-                "outcome": trace["outcome"],
-                "reply_char_count": trace["reply_char_count"],
-                "model": trace.get("model"),
-                "ttl": trace["ttl"],
-                "bucket": trace.get("bucket", "trace"),
-            }
-        )
+        item: dict[str, Any] = {
+            "chat_id": trace["chat_id"],
+            "sk": f"{trace['ts']}#{trace['trace_id']}",
+            "ts": trace["ts"],
+            "trace_id": trace["trace_id"],
+            "user_message": trace["user_message"],
+            "fast_path": bool(trace["fast_path"]),
+            "playbook_hits": json.dumps(trace["playbook_hits"], ensure_ascii=False),
+            "history_msg_count": trace["history_msg_count"],
+            "history_char_count": trace["history_char_count"],
+            "tools": json.dumps(trace["tools"], ensure_ascii=False),
+            "iterations": trace["iterations"],
+            "usage": json.dumps(trace["usage"], ensure_ascii=False),
+            "usage_by_iteration": json.dumps(trace["usage_by_iteration"], ensure_ascii=False),
+            "total_ms": trace["total_ms"],
+            "outcome": trace["outcome"],
+            "reply_char_count": trace["reply_char_count"],
+            "model": trace.get("model"),
+            "ttl": trace["ttl"],
+            "bucket": trace.get("bucket", "trace"),
+        }
+        if trace.get("reply") is not None:
+            item["reply"] = trace["reply"]
+        self._traces.put_item(Item=item)
 
     @staticmethod
     def _item_to_trace(item: dict[str, Any]) -> dict[str, Any]:
@@ -1644,6 +1670,7 @@ class DynamoDBBackend:
             "usage_by_iteration": json.loads(item["usage_by_iteration"]),
             "total_ms": int(item.get("total_ms", 0)),
             "outcome": item.get("outcome"),
+            "reply": item.get("reply"),
             "reply_char_count": int(item.get("reply_char_count", 0)),
             "model": item.get("model"),
             "ttl": int(item.get("ttl", 0)),
@@ -1672,6 +1699,39 @@ class DynamoDBBackend:
                 Limit=limit,
             )
         return [self._item_to_trace(item) for item in resp.get("Items", [])]
+
+    def get_trace(
+        self, trace_id: str, chat_id: str | None = None
+    ) -> dict[str, Any] | None:
+        if chat_id is not None:
+            base_kwargs: dict[str, Any] = {
+                "KeyConditionExpression": Key("chat_id").eq(chat_id),
+                "FilterExpression": Attr("trace_id").eq(trace_id),
+                "ScanIndexForward": False,
+                "Limit": 100,
+            }
+        else:
+            base_kwargs = {
+                "IndexName": "trace-time-index",
+                "KeyConditionExpression": Key("bucket").eq("trace"),
+                "FilterExpression": Attr("trace_id").eq(trace_id),
+                "ScanIndexForward": False,
+                "Limit": 100,
+            }
+
+        last_key = None
+        for _ in range(MAX_GET_TRACE_PAGES):
+            kwargs = dict(base_kwargs)
+            if last_key is not None:
+                kwargs["ExclusiveStartKey"] = last_key
+            resp = self._traces.query(**kwargs)
+            items = resp.get("Items", [])
+            if items:
+                return self._item_to_trace(items[0])
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+        return None
 
     def save_correction(
         self,

@@ -879,3 +879,108 @@ def test_push_daily_summary_logs_skip_with_ny_date_not_system_today(local_store,
         for r in caplog.records
     )
     assert not any(date.today().isoformat() in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# generate_market_summary() request trace observability (all 3 exit paths)
+# ---------------------------------------------------------------------------
+
+
+def test_generate_market_summary_saves_trace_on_completed_and_cache_hit(
+    local_store, mock_finnhub, mock_groq, mock_quotes
+):
+    from agent.db.backend import get_backend
+
+    ms.refresh_news(days_back=1)
+    mock_groq.chat.completions.create.return_value = _text_response("*📊 科技股動態* 摘要內容")
+
+    out1 = ms.generate_market_summary(days_back=1)
+    out2 = ms.generate_market_summary(days_back=1)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 2
+
+    # list_traces returns newest first: [cache_hit, completed]
+    cache_trace, completed_trace = traces[0], traces[1]
+
+    assert completed_trace["chat_id"] == "__market_summary__"
+    assert completed_trace["outcome"] == "completed"
+    assert completed_trace["user_message"] == "market_summary(days_back=1)"
+    assert completed_trace["fast_path"] is False
+    assert completed_trace["iterations"] == 1
+    assert completed_trace["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 20,
+        "total_tokens": 30,
+    }
+    assert len(completed_trace["usage_by_iteration"]) == 1
+    u = completed_trace["usage_by_iteration"][0]
+    assert u["iteration"] == 1
+    assert u["duration_ms"] >= 0
+    assert u["prompt"] == 10
+    assert u["completion"] == 20
+    assert u["action"] == "final_reply"
+    assert completed_trace["reply"] == out1["summary"]
+    assert completed_trace["reply_char_count"] == len(out1["summary"])
+    assert len(completed_trace["tools"]) == 1
+    select_tool = completed_trace["tools"][0]
+    assert select_tool["name"] == "select_news"
+    assert select_tool["ok"] is True
+    assert select_tool["date_range"] == "2027-01-15"
+    # Capped at 20 items even though 12 tech symbols * 2 + 1 AI > 20
+    assert len(select_tool["evidence_preview"]) == 20
+    assert all(len(it["headline"]) <= 100 for it in select_tool["evidence_preview"])
+    assert all(
+        {"symbol", "published_at", "source", "headline"} <= set(it.keys())
+        for it in select_tool["evidence_preview"]
+    )
+
+    assert cache_trace["chat_id"] == "__market_summary__"
+    assert cache_trace["outcome"] == "cache_hit"
+    assert cache_trace["iterations"] == 0
+    assert cache_trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert cache_trace["usage_by_iteration"] == []
+    assert cache_trace["reply"] == out2["summary"]
+    assert cache_trace["reply_char_count"] == len(out2["summary"])
+    assert cache_trace["tools"][0]["name"] == "select_news"
+    assert len(cache_trace["tools"][0]["evidence_preview"]) == 20
+
+
+def test_generate_market_summary_saves_trace_on_no_news(local_store, mock_groq, mock_quotes):
+    from agent.db.backend import get_backend
+
+    out = ms.generate_market_summary(days_back=2)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["chat_id"] == "__market_summary__"
+    assert trace["outcome"] == "no_news"
+    assert trace["user_message"] == "market_summary(days_back=2)"
+    assert trace["iterations"] == 0
+    assert trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert trace["usage_by_iteration"] == []
+    assert trace["tools"][0]["name"] == "select_news"
+    assert trace["tools"][0]["evidence_preview"] == []
+    assert trace["reply"] == out["summary"]
+    assert trace["reply_char_count"] == len(out["summary"])
+
+
+def test_generate_market_summary_survives_save_trace_failure(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch, caplog
+):
+    from agent.db.backend import get_backend
+
+    ms.refresh_news(days_back=1)
+    mock_groq.chat.completions.create.return_value = _text_response("正常摘要")
+
+    def boom(_trace):
+        raise RuntimeError("trace store down")
+
+    monkeypatch.setattr(get_backend(), "save_trace", boom)
+
+    with caplog.at_level(logging.WARNING):
+        out = ms.generate_market_summary(days_back=1)
+
+    assert out["summary"].endswith("正常摘要")
+    assert any("save_trace failed" in r.message for r in caplog.records)

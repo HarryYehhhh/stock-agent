@@ -16,11 +16,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime, timedelta
+import time
+import uuid
+from datetime import date, datetime, timedelta, timezone
 
 from aws_lambda_powertools import Logger
 
-from agent.agent import MODEL, _client
+from agent.agent import MODEL, TRACE_MAX_REPLY_CHARS, TRACE_TTL_SECONDS, _client, _truncate_text
 from agent.config import finnhub_api_key
 from agent.db.backend import get_backend
 from agent.db.subscribers import get_all_active
@@ -362,9 +364,79 @@ def generate_market_summary(days_back: int = 1) -> dict:
     the same day's date, days_back and selected news set returns the cached
     summary without calling Groq again (ADR-0006 §3 revision).
     """
+    trace_start = time.perf_counter()
+    trace_id = uuid.uuid4().hex[:12]
+    trace_ts = datetime.now(timezone.utc).isoformat()
+
+    select_started = time.perf_counter()
     news = select_news(days_back)
+    select_ms = int((time.perf_counter() - select_started) * 1000)
     selected_news = news["big7"] + news["ai"]
     date_range = _compute_date_range(selected_news)
+
+    evidence_preview = [
+        {
+            "symbol": str(it.get("symbol") or ""),
+            "published_at": to_taipei_date(it.get("published_at"))
+            or str(it.get("published_at") or ""),
+            "source": str(it.get("source") or ""),
+            "headline": _truncate_text(str(it.get("headline") or ""), 100),
+        }
+        for it in selected_news[:20]
+    ]
+    select_tool_entry: dict = {
+        "iteration": 1,
+        "name": "select_news",
+        "args": json.dumps({"days_back": days_back}),
+        "duration_ms": select_ms,
+        "result_type": "dict",
+        "result_size": len(selected_news),
+        "ok": True,
+        "evidence_preview": evidence_preview,
+    }
+    if date_range:
+        select_tool_entry["date_range"] = date_range
+
+    def _save_summary_trace(
+        outcome: str,
+        summary_text: str,
+        iterations: int,
+        usage_by_iteration: list[dict],
+    ) -> None:
+        total_ms = int((time.perf_counter() - trace_start) * 1000)
+        prompt_tokens = sum(u.get("prompt", 0) for u in usage_by_iteration)
+        completion_tokens = sum(u.get("completion", 0) for u in usage_by_iteration)
+        trace = {
+            "chat_id": "__market_summary__",
+            "ts": trace_ts,
+            "trace_id": trace_id,
+            "user_message": f"market_summary(days_back={days_back})",
+            "fast_path": False,
+            "playbook_hits": [],
+            "history_msg_count": 0,
+            "history_char_count": 0,
+            "tools": [select_tool_entry],
+            "iterations": iterations,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "usage_by_iteration": usage_by_iteration,
+            "total_ms": total_ms,
+            "outcome": outcome,
+            "reply": _truncate_text(summary_text, TRACE_MAX_REPLY_CHARS),
+            "reply_char_count": len(summary_text),
+            "model": MODEL,
+            "ttl": int(time.time()) + TRACE_TTL_SECONDS,
+            "bucket": "trace",
+        }
+        try:
+            get_backend().save_trace(trace)
+        except Exception:
+            log.warning(
+                "save_trace failed for market_summary trace_id=%s", trace_id, exc_info=True
+            )
 
     if not news["big7"] and not news["ai"]:
         indexes = fetch_index_quotes()
@@ -372,6 +444,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
         summary = "本地儲存中沒有這個區間的科技股或 AI 新聞，請先執行新聞抓取。"
         if index_block:
             summary = f"{index_block}\n\n{summary}"
+        _save_summary_trace("no_news", summary, iterations=0, usage_by_iteration=[])
         return {"summary": summary, "news": news, "indexes": indexes, "date_range": date_range}
 
     summary_date = taipei_today().isoformat()
@@ -384,6 +457,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
             "market summary cache hit (date=%s days_back=%d hash=%s), skipping Groq call",
             summary_date, days_back, news_ids_hash,
         )
+        _save_summary_trace("cache_hit", cached["summary"], iterations=0, usage_by_iteration=[])
         return {
             "summary": cached["summary"],
             "summary_id": cached.get("id"),
@@ -437,6 +511,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
         f"[科技股個股報價]\n{stock_lines}\n\n"
         f"{_format_news_block(news)}"
     )
+    llm_started = time.perf_counter()
     response = _client().chat.completions.create(
         model=MODEL,
         messages=[
@@ -445,18 +520,35 @@ def generate_market_summary(days_back: int = 1) -> dict:
         ],
         temperature=0.5,
     )
+    llm_ms = int((time.perf_counter() - llm_started) * 1000)
     usage = getattr(response, "usage", None)
+    prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+    completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
     if usage:
         log.info(
             "groq usage (market summary): input=%s output=%s",
-            getattr(usage, "prompt_tokens", 0),
-            getattr(usage, "completion_tokens", 0),
+            prompt_tokens,
+            completion_tokens,
         )
     summary = (response.choices[0].message.content or "").strip()
     if index_block:
         summary = f"{index_block}\n\n{summary}"
     summary_id = backend.insert_market_summary(
         summary, news_ids, summary_date, days_back, news_ids_hash
+    )
+    _save_summary_trace(
+        "completed",
+        summary,
+        iterations=1,
+        usage_by_iteration=[
+            {
+                "iteration": 1,
+                "duration_ms": llm_ms,
+                "prompt": prompt_tokens,
+                "completion": completion_tokens,
+                "action": "final_reply",
+            }
+        ],
     )
     return {
         "summary": summary,
