@@ -43,6 +43,7 @@ def test_list_prints_table_for_saved_traces(local_store, capsys):
     out = capsys.readouterr().out
     assert exit_code == 0
     assert "ts (UTC+8)" in out
+    assert "llm_start (UTC+8)" in out
     assert "llm_ms" in out
     assert "2026-07-29 08:00:00" in out
     assert "abc" in out
@@ -115,20 +116,21 @@ def test_list_formats_taipei_timestamp_aligned_and_displays_llm_ms(local_store, 
     lines = out.strip().splitlines()
     assert len(lines) == 4  # header + 3 rows
     assert "ts (UTC+8)" in lines[0]
+    assert "llm_start (UTC+8)" in lines[0]
     assert "llm_ms" in lines[0]
 
-    # Row 1: rich-ms (Taipei 2026-12-24 03:36:39, no microseconds, llm_ms=1080)
-    assert lines[1].startswith("2026-12-24 03:36:39  rich-ms")
+    # Row 1: rich-ms (Taipei ts 2026-12-24 03:36:39, llm_start 2026-12-24 03:36:40, llm_ms=1080)
+    assert lines[1].startswith("2026-12-24 03:36:39  2026-12-24 03:36:40  rich-ms")
     assert ".079196" not in lines[1]
     assert "1080" in lines[1]
     assert "1355" in lines[1]
 
-    # Row 2: zero-iter -> llm_ms=0
-    assert lines[2].startswith("2026-12-24 02:00:00  zero-iter")
+    # Row 2: zero-iter -> llm_start="-", llm_ms=0
+    assert lines[2].startswith("2026-12-24 02:00:00  -                    zero-iter")
     assert "      0        15" in lines[2]
 
-    # Row 3: legacy-ms -> llm_ms="-"
-    assert lines[3].startswith("2026-12-24 01:00:00  legacy-ms")
+    # Row 3: legacy-ms -> llm_start="-", llm_ms="-"
+    assert lines[3].startswith("2026-12-24 01:00:00  -                    legacy-ms")
     assert "      -       400" in lines[3]
 
     # --json still preserves raw UTC ISO8601 ts
@@ -290,9 +292,17 @@ def _rich_trace(trace_id: str = "rcpt001", chat_id: str = "111", ts: str = "2026
         "iterations": 3,
         "usage": {"prompt_tokens": 700, "completion_tokens": 120, "total_tokens": 820},
         "usage_by_iteration": [
-            {"iteration": 1, "duration_ms": 420, "prompt": 300, "completion": 40, "action": "tool_calls"},
+            {
+                "iteration": 1,
+                "started_at": "2026-12-23T19:36:40.000000+00:00",
+                "duration_ms": 420,
+                "prompt": 300,
+                "completion": 40,
+                "action": "tool_calls",
+            },
             {
                 "iteration": 2,
+                "started_at": "2026-12-23T19:36:41.000000+00:00",
                 "duration_ms": 150,
                 "prompt": 0,
                 "completion": 0,
@@ -301,7 +311,14 @@ def _rich_trace(trace_id: str = "rcpt001", chat_id: str = "111", ts: str = "2026
                 "status_code": 400,
                 "error": "invalid args",
             },
-            {"iteration": 3, "duration_ms": 510, "prompt": 400, "completion": 80, "action": "final_reply"},
+            {
+                "iteration": 3,
+                "started_at": "2026-12-23T19:36:42.000000+00:00",
+                "duration_ms": 510,
+                "prompt": 400,
+                "completion": 80,
+                "action": "final_reply",
+            },
         ],
         "total_ms": 1355,
         "outcome": "completed",
@@ -331,12 +348,12 @@ def test_show_by_trace_id_renders_harbor_receipt_timeline(local_store, capsys):
     assert "stock-news#個股新聞" in out
     assert "2 msgs" in out
     # Timeline in order: iteration 1 -> tool calls -> iteration 2 error -> iteration 3 final
-    idx_iter1 = out.index("#1 LLM")
+    idx_iter1 = out.index("#1 LLM @ 2026-12-24 03:36:40")
     idx_news = out.index("get_stock_news")
     idx_ev = out.index("[2026-07-28] Reuters: Apple launches next-gen AI silicon")
     idx_quote = out.index("get_quote")
-    idx_iter2 = out.index("#2 LLM")
-    idx_iter3 = out.index("#3 LLM")
+    idx_iter2 = out.index("#2 LLM ERROR @ 2026-12-24 03:36:41")
+    idx_iter3 = out.index("#3 LLM @ 2026-12-24 03:36:42")
     assert idx_iter1 < idx_news < idx_ev < idx_quote < idx_iter2 < idx_iter3
     assert "AAPL price=213.25 (+1.31%)" in out
     assert "tool_use_failed" in out
@@ -434,7 +451,8 @@ def test_show_legacy_trace_without_reply_degrades_gracefully(local_store, capsys
     assert _run(["show", "legacy01"]) == 0
     out = capsys.readouterr().out
     assert "400ms (LLM -)" in out
-    assert "#1 LLM" in out
+    assert "#1 LLM (?ms | 100→30 tok)" in out
+    assert "@" not in out
     assert "100→30 tok" in out
     assert "（舊版 trace 未記錄回覆全文，reply_char_count=77）" in out
 
@@ -495,3 +513,19 @@ def test_total_llm_ms_and_list_ts_edge_cases():
     assert trace_main._format_taipei_list_ts("") == "-"
     assert trace_main._format_taipei_list_ts(None) == "-"
     assert trace_main._format_taipei_list_ts("not-an-iso-timestamp-at-all") == "not-an-iso-timestam"
+
+    # _first_llm_started_at edge cases
+    assert trace_main._first_llm_started_at({"usage_by_iteration": []}) is None
+    assert trace_main._first_llm_started_at({"usage_by_iteration": [{"prompt": 10}]}) is None
+    assert (
+        trace_main._first_llm_started_at(
+            {
+                "usage_by_iteration": [
+                    {"started_at": ""},
+                    {"started_at": "2026-12-23T19:36:40+00:00"},
+                    {"started_at": "2026-12-23T19:36:45+00:00"},
+                ]
+            }
+        )
+        == "2026-12-23T19:36:40+00:00"
+    )

@@ -418,6 +418,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
     for _ in range(MAX_TOOL_LOOPS):
         iterations += 1
         llm_started = time.perf_counter()
+        llm_started_at = datetime.now(timezone.utc).isoformat()
         try:
             response = _client().chat.completions.create(
                 model=MODEL,
@@ -432,6 +433,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
                 raise
             usage_by_iteration.append({
                 "iteration": iterations,
+                "started_at": llm_started_at,
                 "duration_ms": llm_ms,
                 "prompt": 0,
                 "completion": 0,
@@ -461,6 +463,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
             llm_ms = int((time.perf_counter() - llm_started) * 1000)
             usage_by_iteration.append({
                 "iteration": iterations,
+                "started_at": llm_started_at,
                 "duration_ms": llm_ms,
                 "prompt": 0,
                 "completion": 0,
@@ -486,6 +489,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
         completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
         usage_by_iteration.append({
             "iteration": iterations,
+            "started_at": llm_started_at,
             "duration_ms": llm_ms,
             "prompt": prompt_tokens,
             "completion": completion_tokens,

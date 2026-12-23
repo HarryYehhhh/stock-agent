@@ -916,6 +916,7 @@ def test_generate_market_summary_saves_trace_on_completed_and_cache_hit(
     assert len(completed_trace["usage_by_iteration"]) == 1
     u = completed_trace["usage_by_iteration"][0]
     assert u["iteration"] == 1
+    assert datetime.fromisoformat(u["started_at"]).tzinfo is not None
     assert u["duration_ms"] >= 0
     assert u["prompt"] == 10
     assert u["completion"] == 20

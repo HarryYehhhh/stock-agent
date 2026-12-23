@@ -6,6 +6,7 @@ resilience, and zero behavioral change to messages/replies.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -124,11 +125,13 @@ def test_completed_outcome_with_tool_call_saves_full_trace(local_store, mock_cli
 
     assert len(trace["usage_by_iteration"]) == 2
     assert trace["usage_by_iteration"][0]["iteration"] == 1
+    assert datetime.fromisoformat(trace["usage_by_iteration"][0]["started_at"]).tzinfo is not None
     assert trace["usage_by_iteration"][0]["duration_ms"] >= 0
     assert trace["usage_by_iteration"][0]["prompt"] == 15
     assert trace["usage_by_iteration"][0]["completion"] == 5
     assert trace["usage_by_iteration"][0]["action"] == "tool_calls"
     assert trace["usage_by_iteration"][1]["iteration"] == 2
+    assert datetime.fromisoformat(trace["usage_by_iteration"][1]["started_at"]).tzinfo is not None
     assert trace["usage_by_iteration"][1]["duration_ms"] >= 0
     assert trace["usage_by_iteration"][1]["prompt"] == 30
     assert trace["usage_by_iteration"][1]["completion"] == 12
@@ -381,6 +384,7 @@ def test_tool_use_failed_retry_and_recovery_records_error_iteration(local_store,
     assert len(trace["usage_by_iteration"]) == 2
     err_entry, ok_entry = trace["usage_by_iteration"]
     assert err_entry["iteration"] == 1
+    assert datetime.fromisoformat(err_entry["started_at"]).tzinfo is not None
     assert err_entry["duration_ms"] >= 0
     assert err_entry["prompt"] == 0
     assert err_entry["completion"] == 0
@@ -392,6 +396,7 @@ def test_tool_use_failed_retry_and_recovery_records_error_iteration(local_store,
     assert len(err_entry["error"]) <= agent_module.TRACE_MAX_ERROR_CHARS
 
     assert ok_entry["iteration"] == 2
+    assert datetime.fromisoformat(ok_entry["started_at"]).tzinfo is not None
     assert ok_entry["action"] == "final_reply"
     assert ok_entry["prompt"] == 25
     assert ok_entry["completion"] == 15
@@ -410,6 +415,7 @@ def test_api_status_error_records_groq_error_in_usage_by_iteration(local_store, 
     assert len(trace["usage_by_iteration"]) == 1
     err_entry = trace["usage_by_iteration"][0]
     assert err_entry["iteration"] == 1
+    assert datetime.fromisoformat(err_entry["started_at"]).tzinfo is not None
     assert err_entry["duration_ms"] >= 0
     assert err_entry["prompt"] == 0
     assert err_entry["completion"] == 0
@@ -534,4 +540,5 @@ def test_non_news_tools_record_compact_summary_preview(local_store, mock_client,
         assert "evidence_preview" not in serialized
         assert "summary_preview" not in serialized
         assert "usage_by_iteration" not in serialized
+        assert "started_at" not in serialized
         assert trace["trace_id"] not in serialized

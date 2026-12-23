@@ -73,13 +73,22 @@ def _total_llm_ms(trace: dict) -> int | None:
     return int(sum(durations))
 
 
+def _first_llm_started_at(trace: dict) -> str | None:
+    for entry in trace.get("usage_by_iteration") or []:
+        if isinstance(entry, dict):
+            started_at = entry.get("started_at")
+            if isinstance(started_at, str) and started_at.strip():
+                return started_at
+    return None
+
+
 def _print_table(traces: list[dict]) -> None:
     if not traces:
         print("(no traces)")
         return
     header = (
-        f"{'ts (UTC+8)':<20} {'trace_id':<14} {'chat_id':<18} {'outcome':<24} "
-        f"{'prompt':>7} {'completion':>10} {'iter':>4} {'#tools':>6} "
+        f"{'ts (UTC+8)':<20} {'llm_start (UTC+8)':<20} {'trace_id':<14} {'chat_id':<18} "
+        f"{'outcome':<24} {'prompt':>7} {'completion':>10} {'iter':>4} {'#tools':>6} "
         f"{'llm_ms':>7} {'total_ms':>9}  user_message"
     )
     print(header)
@@ -89,8 +98,9 @@ def _print_table(traces: list[dict]) -> None:
         llm_ms = _total_llm_ms(t)
         llm_ms_str = str(llm_ms) if llm_ms is not None else "-"
         ts_str = _format_taipei_list_ts(t.get("ts"))
+        llm_start_str = _format_taipei_list_ts(_first_llm_started_at(t))
         print(
-            f"{ts_str:<20} {t.get('trace_id', ''):<14} {t.get('chat_id', ''):<18} "
+            f"{ts_str:<20} {llm_start_str:<20} {t.get('trace_id', ''):<14} {t.get('chat_id', ''):<18} "
             f"{t.get('outcome', ''):<24} "
             f"{usage.get('prompt_tokens', 0):>7} {usage.get('completion_tokens', 0):>10} "
             f"{t.get('iterations', 0):>4} {len(t.get('tools') or []):>6} "
@@ -157,16 +167,24 @@ def _format_receipt(trace: dict) -> str:
             llm_entries = llm_by_iter.get(it, [])
             for u in llm_entries:
                 dur_str = f"{u['duration_ms']}ms" if "duration_ms" in u else "?ms"
+                started_raw = u.get("started_at")
+                started_part = (
+                    f" @ {_format_taipei_list_ts(started_raw)}"
+                    if isinstance(started_raw, str) and started_raw.strip()
+                    else ""
+                )
                 if u.get("action") == "error" or u.get("event"):
                     event = u.get("event") or "error"
                     status = u.get("status_code")
                     status_part = f" status={status}" if status is not None else ""
                     err_text = u.get("error") or ""
-                    lines.append(f"  #{it} LLM ERROR ({dur_str} | {event}{status_part}) {err_text}".rstrip())
+                    lines.append(
+                        f"  #{it} LLM ERROR{started_part} ({dur_str} | {event}{status_part}) {err_text}".rstrip()
+                    )
                 else:
                     action_part = f" | {u['action']}" if u.get("action") else ""
                     lines.append(
-                        f"  #{it} LLM ({dur_str} | {u.get('prompt', 0)}→{u.get('completion', 0)} tok{action_part})"
+                        f"  #{it} LLM{started_part} ({dur_str} | {u.get('prompt', 0)}→{u.get('completion', 0)} tok{action_part})"
                     )
 
             iter_tools = tools_by_iter.get(it, [])

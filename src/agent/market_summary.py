@@ -512,6 +512,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
         f"{_format_news_block(news)}"
     )
     llm_started = time.perf_counter()
+    llm_started_at = datetime.now(timezone.utc).isoformat()
     response = _client().chat.completions.create(
         model=MODEL,
         messages=[
@@ -543,6 +544,7 @@ def generate_market_summary(days_back: int = 1) -> dict:
         usage_by_iteration=[
             {
                 "iteration": 1,
+                "started_at": llm_started_at,
                 "duration_ms": llm_ms,
                 "prompt": prompt_tokens,
                 "completion": completion_tokens,
