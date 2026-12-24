@@ -15,6 +15,16 @@ Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
 <!-- 新條目從這裡開始 -->
 
+## 2026-12-24 — daily-summary-full-trace — evaluator — ✅ Pass
+- 連結：docs/qa-reports/daily-summary-full-trace.md
+- 驗證：Unit 617/617 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 645/645 passed）；CLI Smoke pass（實測 `non_trading_day`、`sync_completed`、`completed`、`push_partial_error`、`groq_error` 全流程寫入 SQLite 並經 `list --chat-id __market_summary__` 與 `show` 檢視，驗證 0 敏感 token 外洩、最大單筆 3,400 bytes、舊 DB 自動遷移與查無 ID exit code 1）；External Smoke not requested（blocking: false）
+- 備註：補齊每日新聞摘要全生命週期 Trace（統一 `chat_id="__market_summary__"`）：`refresh_news()` 拆出 `fetch_company_news`/`fetch_tech_news`/`insert_news` 3 步驟與過濾統計（`sync_completed`/`sync_empty`/`sync_partial_error`/`sync_error` 先記 trace 再 re-raise）；`generate_market_summary()` 補齊 `fetch_index_quotes`/`fetch_stock_quotes` 報價步驟、新聞標題脫敏及 Groq 失敗 `groq_error`（先記 trace 再 re-raise）；`push_daily_summary()` 涵蓋全部 6 條出口分支（`non_trading_day`/`push_no_news`/`push_no_subscribers`/`push_already_notified`/`push_completed`/`push_partial_error`）；`agent.py` `_sanitize_error()` 補齊 Telegram Bot Token 遮罩。DB Schema 與 `infra/template.yaml` 零變動。循環次數 1；🔴 0、🟡 0、🟢 3。可合併。
+
+## 2026-12-24 — trace-receipt-show — evaluator — ✅ Pass
+- 連結：docs/qa-reports/trace-receipt-show.md
+- 驗證：Unit 600/600 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 628/628 passed）；CLI Smoke pass（`TZ=UTC` 獨立實測舊 SQLite DB 自動遷移 `reply` 欄位、`list` 對齊台灣時間 `ts (UTC+8)` / `llm_start (UTC+8)` 與 `llm_ms`、`show <trace_id>` 含 `Latency (LLM ...)` 與逐輪 `@ YYYY-MM-DD HH:MM:SS`、`show --latest`、`--chat-id __market_summary__`、`--json` 保留原 UTC 時間戳、token 遮罩與錯誤退出碼 1/2）；External Smoke not requested（blocking: false）
+- 備註：實作完整 Request Trace 收據與 `python -m agent.trace show`（`agent.py` 補齊 `reply` 截斷至 4000 字、每輪 LLM `started_at`/耗時/動作/錯誤事件、`evidence_preview` 與 `summary_preview`；`market_summary.py` 3 條出口路徑寫入 `__market_summary__` trace 並於 `completed` 記錄 `started_at`；SQLite 自動遷移 `reply` 欄位並於雙後端實作 `get_trace()`，DynamoDB 複用 `trace-time-index` 支援有上限分頁；CLI `list` 顯示對齊之 `ts (UTC+8)`、`llm_start (UTC+8)`、`trace_id`、`llm_ms` 與訊息預覽，新增 `show` Harbor Receipt 時間線含 `LLM` 總耗時、逐輪執行時間點與舊 trace 優雅降級）；`infra/template.yaml` 零變動。循環次數 3（含 Round 2 `llm_ms`/`ts (UTC+8)` 與 Round 3 `started_at`/`llm_start (UTC+8)` 追補驗收）；🔴 0、🟡 1（DynamoDB 無 `--chat-id` 查詢受 10 頁上限權衡）、🟢 3。可合併。
+
 ## 2026-12-22 — fix-news-freshness — evaluator — ✅ Pass
 - 連結：docs/qa-reports/fix-news-freshness.md
 - 驗證：Unit 578/578 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（本機非沙盒執行 `tests/test_local_integration.py` 全綠，合計 606/606 passed）；CLI Smoke pass（`python -m agent.trace list --json` 實測驗證 `published_dates`/`date_range` 與 sanitized `error`）；External Smoke not requested（blocking: false）

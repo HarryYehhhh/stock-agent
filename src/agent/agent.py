@@ -31,8 +31,13 @@ MAX_TOOL_USE_FAILED_RETRIES = 3
 TRACE_TTL_SECONDS = 30 * 24 * 3600
 TRACE_MAX_PUBLISHED_DATES = 20
 TRACE_MAX_ERROR_CHARS = 300
+TRACE_MAX_REPLY_CHARS = 4000
+TRACE_MAX_EVIDENCE_ITEMS = 5
+TRACE_MAX_HEADLINE_CHARS = 120
+TRACE_MAX_SUMMARY_PREVIEW_CHARS = 200
 
 _TOKEN_RE = re.compile(r"token=[^&\s]+")
+_BOT_TOKEN_RE = re.compile(r"(?<=api\.telegram\.org/bot)[^/\s'\"]+|(?<=/bot)\d+:[^/\s'\"]+")
 
 # --- Playbook pre-injection (ADR-0009) ---
 # top_k=2 per spec/contract: at most the two best-matching playbook sections
@@ -129,7 +134,17 @@ def _build_playbook_context(hits: list[tuple[Section, float]]) -> str:
 
 
 def _sanitize_error(msg: str) -> str:
-    return _TOKEN_RE.sub("token=***", msg)
+    return _BOT_TOKEN_RE.sub("***", _TOKEN_RE.sub("token=***", msg))
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 3] + "..."
+
+
+def _truncate_error(msg: str) -> str:
+    return _truncate_text(_sanitize_error(msg), TRACE_MAX_ERROR_CHARS)
 
 
 def _build_tools() -> list[dict]:
@@ -174,15 +189,53 @@ def _run_tool(name: str, tool_input: dict) -> dict:
         return {"error": _sanitize_error(str(e)), "tool": name}
 
 
+def _build_summary_preview(tool_result: dict) -> str:
+    result_list = tool_result.get("result")
+    if isinstance(result_list, list):
+        if not result_list:
+            return "[] (0 items)"
+        if (
+            isinstance(result_list[0], dict)
+            and "symbol" in result_list[0]
+            and "date" in result_list[0]
+        ):
+            parts = []
+            for it in result_list[:5]:
+                hour = f" ({it['hour']})" if it.get("hour") else ""
+                parts.append(f"{it.get('symbol', '?')} {it.get('date', '?')}{hour}")
+            suffix = f" (total {len(result_list)})" if len(result_list) > 5 else ""
+            return ", ".join(parts) + suffix
+        return " ".join(json.dumps(result_list[:3], ensure_ascii=False, default=str).split())
+
+    if "symbol" in tool_result and "current_price" in tool_result:
+        pct = tool_result.get("change_percent")
+        pct_str = f" ({pct:+.2f}%)" if isinstance(pct, (int, float)) else ""
+        return f"{tool_result.get('symbol')} price={tool_result.get('current_price')}{pct_str}"
+
+    kb_results = tool_result.get("results")
+    if isinstance(kb_results, list):
+        sources = [
+            str(r["source"])
+            for r in kb_results[:5]
+            if isinstance(r, dict) and r.get("source")
+        ]
+        if sources:
+            return f"hits({len(kb_results)}): {', '.join(sources)}"
+        return f"hits({len(kb_results)})"
+
+    summary = tool_result.get("summary")
+    if isinstance(summary, str):
+        return " ".join(summary.split())
+
+    return " ".join(json.dumps(tool_result, ensure_ascii=False, default=str).split())
+
+
 def _summarize_tool_trace_extras(tool_result: dict, tool_ok: bool) -> dict:
     """Extract compact observability fields for `tool_trace` without risking
     DynamoDB item-size bloat."""
     extras: dict = {}
     if not tool_ok:
-        sanitized = _sanitize_error(str(tool_result.get("error") or ""))
-        if len(sanitized) > TRACE_MAX_ERROR_CHARS:
-            sanitized = sanitized[: TRACE_MAX_ERROR_CHARS - 3] + "..."
-        extras["error"] = sanitized
+        extras["error"] = _truncate_error(str(tool_result.get("error") or ""))
         return extras
 
     date_range = tool_result.get("date_range")
@@ -199,6 +252,30 @@ def _summarize_tool_trace_extras(tool_result: dict, tool_ok: bool) -> dict:
         })
         if dates:
             extras["published_dates"] = dates[:TRACE_MAX_PUBLISHED_DATES]
+
+        news_items = [
+            item for item in result_list if isinstance(item, dict) and "headline" in item
+        ]
+        if news_items:
+            extras["evidence_preview"] = [
+                {
+                    "published_at": to_taipei_date(item.get("published_at"))
+                    or str(item.get("published_at") or ""),
+                    "source": str(item.get("source") or ""),
+                    "headline": _truncate_text(
+                        _sanitize_error(str(item.get("headline") or "")),
+                        TRACE_MAX_HEADLINE_CHARS,
+                    ),
+                }
+                for item in news_items[:TRACE_MAX_EVIDENCE_ITEMS]
+            ]
+            return extras
+
+    preview = _build_summary_preview(tool_result)
+    if preview:
+        extras["summary_preview"] = _truncate_text(
+            _sanitize_error(preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        )
     return extras
 
 
@@ -244,8 +321,8 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
 
     def finalize(outcome: str, reply: str) -> str:
         total_ms = int((time.perf_counter() - trace_start) * 1000)
-        prompt_tokens = sum(u["prompt"] for u in usage_by_iteration)
-        completion_tokens = sum(u["completion"] for u in usage_by_iteration)
+        prompt_tokens = sum(u.get("prompt", 0) for u in usage_by_iteration)
+        completion_tokens = sum(u.get("completion", 0) for u in usage_by_iteration)
         trace = {
             "chat_id": trace_chat_id,
             "ts": trace_ts,
@@ -267,6 +344,7 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
             "usage_by_iteration": usage_by_iteration,
             "total_ms": total_ms,
             "outcome": outcome,
+            "reply": _truncate_text(reply, TRACE_MAX_REPLY_CHARS),
             "reply_char_count": len(reply),
             "model": MODEL,
             "ttl": int(time.time()) + TRACE_TTL_SECONDS,
@@ -340,6 +418,8 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
 
     for _ in range(MAX_TOOL_LOOPS):
         iterations += 1
+        llm_started = time.perf_counter()
+        llm_started_at = datetime.now(timezone.utc).isoformat()
         try:
             response = _client().chat.completions.create(
                 model=MODEL,
@@ -348,9 +428,21 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
                 temperature=0.7,
             )
         except BadRequestError as e:
+            llm_ms = int((time.perf_counter() - llm_started) * 1000)
             error_code = e.body.get("error", {}).get("code") if isinstance(e.body, dict) else None
             if error_code != "tool_use_failed":
                 raise
+            usage_by_iteration.append({
+                "iteration": iterations,
+                "started_at": llm_started_at,
+                "duration_ms": llm_ms,
+                "prompt": 0,
+                "completion": 0,
+                "action": "error",
+                "event": "tool_use_failed",
+                "status_code": getattr(e, "status_code", 400),
+                "error": _truncate_error(str(e)),
+            })
             tool_use_failed_count += 1
             if tool_use_failed_count > MAX_TOOL_USE_FAILED_RETRIES:
                 log.warning(
@@ -369,6 +461,18 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
             })
             continue
         except APIStatusError as e:
+            llm_ms = int((time.perf_counter() - llm_started) * 1000)
+            usage_by_iteration.append({
+                "iteration": iterations,
+                "started_at": llm_started_at,
+                "duration_ms": llm_ms,
+                "prompt": 0,
+                "completion": 0,
+                "action": "error",
+                "event": "groq_error",
+                "status_code": e.status_code,
+                "error": _truncate_error(str(e)),
+            })
             log.warning(
                 "groq API error status=%s: %s", e.status_code, _sanitize_error(str(e))
             )
@@ -378,19 +482,26 @@ def run_agent(user_message: str, history: list[dict], chat_id: str | None = None
                 return finalize("groq_error", GROQ_RATE_LIMIT_MESSAGE)
             return finalize("groq_error", GROQ_ERROR_MESSAGE)
 
+        llm_ms = int((time.perf_counter() - llm_started) * 1000)
+        message = response.choices[0].message
+        tool_calls = message.tool_calls
         usage = getattr(response, "usage", None)
+        prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+        completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+        usage_by_iteration.append({
+            "iteration": iterations,
+            "started_at": llm_started_at,
+            "duration_ms": llm_ms,
+            "prompt": prompt_tokens,
+            "completion": completion_tokens,
+            "action": "tool_calls" if tool_calls else "final_reply",
+        })
         if usage:
-            prompt_tokens = getattr(usage, "prompt_tokens", 0)
-            completion_tokens = getattr(usage, "completion_tokens", 0)
-            usage_by_iteration.append({"prompt": prompt_tokens, "completion": completion_tokens})
             log.info(
                 "groq usage: input=%s output=%s",
                 prompt_tokens,
                 completion_tokens,
             )
-
-        message = response.choices[0].message
-        tool_calls = message.tool_calls
         if tool_calls:
             messages.append({
                 "role": "assistant",

@@ -16,11 +16,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime, timedelta
+import time
+import uuid
+from datetime import date, datetime, timedelta, timezone
 
 from aws_lambda_powertools import Logger
 
-from agent.agent import MODEL, _client
+from agent.agent import (
+    MODEL,
+    TRACE_MAX_REPLY_CHARS,
+    TRACE_MAX_SUMMARY_PREVIEW_CHARS,
+    TRACE_TTL_SECONDS,
+    _client,
+    _sanitize_error,
+    _truncate_error,
+    _truncate_text,
+)
 from agent.config import finnhub_api_key
 from agent.db.backend import get_backend
 from agent.db.subscribers import get_all_active
@@ -121,29 +132,147 @@ def _is_trading_day(ny_date: date) -> bool:
     return not any(h.get("atDate") == iso and not h.get("tradingHour") for h in holidays)
 
 
+def _save_pipeline_trace(
+    *,
+    trace_id: str,
+    trace_ts: str,
+    trace_start: float,
+    user_message: str,
+    outcome: str,
+    reply: str,
+    tools: list[dict],
+    iterations: int = 0,
+    usage_by_iteration: list[dict] | None = None,
+) -> None:
+    """Persist a pure-observability trace under chat_id='__market_summary__'.
+
+    Failures are logged and swallowed so tracing never affects pipeline output.
+    """
+    usage_entries = usage_by_iteration or []
+    total_ms = int((time.perf_counter() - trace_start) * 1000)
+    prompt_tokens = sum(u.get("prompt", 0) for u in usage_entries)
+    completion_tokens = sum(u.get("completion", 0) for u in usage_entries)
+    sanitized_reply = _sanitize_error(reply)
+    trace = {
+        "chat_id": "__market_summary__",
+        "ts": trace_ts,
+        "trace_id": trace_id,
+        "user_message": user_message,
+        "fast_path": False,
+        "playbook_hits": [],
+        "history_msg_count": 0,
+        "history_char_count": 0,
+        "tools": tools,
+        "iterations": iterations,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+        "usage_by_iteration": usage_entries,
+        "total_ms": total_ms,
+        "outcome": outcome,
+        "reply": _truncate_text(sanitized_reply, TRACE_MAX_REPLY_CHARS),
+        "reply_char_count": len(sanitized_reply),
+        "model": MODEL,
+        "ttl": int(time.time()) + TRACE_TTL_SECONDS,
+        "bucket": "trace",
+    }
+    try:
+        get_backend().save_trace(trace)
+    except Exception:
+        log.warning(
+            "save_trace failed for %s trace_id=%s", user_message, trace_id, exc_info=True
+        )
+
+
+def _index_quotes_tool_entry(indexes: list[dict], duration_ms: int) -> dict:
+    if indexes:
+        preview = ", ".join(
+            f"{q['symbol']} {q['close']:.2f} ({q['change_percent']:+.2f}%)"
+            for q in indexes
+        )
+    else:
+        preview = "無法取得大盤報價"
+    return {
+        "iteration": 1,
+        "name": "fetch_index_quotes",
+        "args": "{}",
+        "duration_ms": duration_ms,
+        "result_type": "list",
+        "result_size": len(indexes),
+        "ok": bool(indexes),
+        "summary_preview": _truncate_text(
+            _sanitize_error(preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+
+
+def _stock_quotes_tool_entry(stock_quotes: list[dict], duration_ms: int) -> dict:
+    fetched_syms = {q["symbol"] for q in stock_quotes}
+    missing = [s for s in TECH_SYMBOLS if s not in fetched_syms]
+    preview = f"{len(stock_quotes)}/{len(TECH_SYMBOLS)}"
+    if missing:
+        preview += f" (missing: {', '.join(missing)})"
+    return {
+        "iteration": 1,
+        "name": "fetch_stock_quotes",
+        "args": json.dumps({"symbols": len(TECH_SYMBOLS)}),
+        "duration_ms": duration_ms,
+        "result_type": "list",
+        "result_size": len(stock_quotes),
+        "ok": bool(stock_quotes),
+        "summary_preview": _truncate_text(
+            _sanitize_error(preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+
+
 def refresh_news(days_back: int = 1) -> int:
     """Fetch tech stock company news and AI-related tech news from Finnhub
     into the local store. Returns the number of newly inserted rows
     (duplicates by headline are ignored)."""
+    trace_start = time.perf_counter()
+    trace_id = uuid.uuid4().hex[:12]
+    trace_ts = datetime.now(timezone.utc).isoformat()
+    user_message = f"refresh_news(days_back={days_back})"
+
     date_from = _date_from(days_back)
     date_to = taipei_today().isoformat()
 
     items: list[dict] = []
+
+    company_started = time.perf_counter()
+    failed_symbols: list[str] = []
+    first_company_err: str | None = None
+    company_raw = 0
+    company_drop_junk = 0
+    company_drop_irrel = 0
+    company_drop_nodate = 0
+    company_drop_stale = 0
+    company_kept = 0
     for symbol in TECH_SYMBOLS:
         try:
             fetched = _fetch_company_news(symbol, date_from, date_to)
         except Exception as e:
             log.warning("company news fetch failed for %s: %s", symbol, e)
+            failed_symbols.append(symbol)
+            if first_company_err is None:
+                first_company_err = f"{symbol}: {e}"
             continue
         for it in fetched[:MAX_STORE_PER_SYMBOL]:
+            company_raw += 1
             headline = (it.get("headline") or "").strip()
             if not headline or is_junk_headline(headline):
+                company_drop_junk += 1
                 continue
             if not is_headline_relevant(symbol, headline):
+                company_drop_irrel += 1
                 log.info("headline filtered as not about %s: %s", symbol, headline)
                 continue
             published_at = _published_at(it)
             if published_at is None:
+                company_drop_nodate += 1
                 log.info(
                     "company news dropped due to missing/invalid datetime (%s): %s",
                     symbol, headline,
@@ -151,6 +280,7 @@ def refresh_news(days_back: int = 1) -> int:
                 continue
             pub_date = to_taipei_date(published_at)
             if pub_date is None or pub_date < date_from:
+                company_drop_stale += 1
                 log.info(
                     "company news dropped as older than %s (%s, published_at=%s): %s",
                     date_from, symbol, published_at, headline,
@@ -167,26 +297,68 @@ def refresh_news(days_back: int = 1) -> int:
                 "source": source,
                 "high_credibility": is_high_credibility_source(source),
             })
+            company_kept += 1
+    company_ms = int((time.perf_counter() - company_started) * 1000)
+    company_preview = (
+        f"ok={len(TECH_SYMBOLS) - len(failed_symbols)}/{len(TECH_SYMBOLS)}, "
+        f"kept={company_kept}/{company_raw} "
+        f"(drop: junk={company_drop_junk}, irrel={company_drop_irrel}, "
+        f"nodate={company_drop_nodate}, stale={company_drop_stale})"
+    )
+    if failed_symbols:
+        company_preview += f", failed=[{', '.join(failed_symbols)}]"
+    company_tool_entry: dict = {
+        "iteration": 1,
+        "name": "fetch_company_news",
+        "args": json.dumps({"symbols": len(TECH_SYMBOLS), "date_from": date_from, "date_to": date_to}),
+        "duration_ms": company_ms,
+        "result_type": "list",
+        "result_size": company_kept,
+        "ok": len(failed_symbols) == 0,
+        "summary_preview": _truncate_text(
+            _sanitize_error(company_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+    if failed_symbols:
+        err_detail = (
+            f"failed={','.join(failed_symbols)}; {first_company_err}"
+            if first_company_err
+            else f"failed={','.join(failed_symbols)}"
+        )
+        company_tool_entry["error"] = _truncate_error(err_detail)
 
+    tech_started = time.perf_counter()
+    tech_error: str | None = None
     try:
         tech_items = _fetch_tech_news()
     except Exception as e:
         log.warning("tech news fetch failed: %s", e)
+        tech_error = _truncate_error(str(e))
         tech_items = []
+    tech_raw = 0
+    tech_drop_junk = 0
+    tech_drop_non_ai = 0
+    tech_drop_nodate = 0
+    tech_drop_stale = 0
     picked = 0
     for it in tech_items:
+        tech_raw += 1
         headline = (it.get("headline") or "").strip()
         summary = it.get("summary") or ""
         if not headline or is_junk_headline(headline):
+            tech_drop_junk += 1
             continue
         if not _AI_PATTERN.search(f"{headline} {summary}"):
+            tech_drop_non_ai += 1
             continue
         published_at = _published_at(it)
         if published_at is None:
+            tech_drop_nodate += 1
             log.info("ai news dropped due to missing/invalid datetime: %s", headline)
             continue
         pub_date = to_taipei_date(published_at)
         if pub_date is None or pub_date < date_from:
+            tech_drop_stale += 1
             log.info(
                 "ai news dropped as older than %s (published_at=%s): %s",
                 date_from, published_at, headline,
@@ -206,8 +378,94 @@ def refresh_news(days_back: int = 1) -> int:
         picked += 1
         if picked >= MAX_STORE_AI:
             break
+    tech_ms = int((time.perf_counter() - tech_started) * 1000)
+    tech_tool_entry: dict = {
+        "iteration": 1,
+        "name": "fetch_tech_news",
+        "args": json.dumps({"date_from": date_from}),
+        "duration_ms": tech_ms,
+        "result_type": "list",
+        "result_size": picked,
+        "ok": tech_error is None,
+    }
+    if tech_error is not None:
+        tech_tool_entry["error"] = tech_error
+    else:
+        tech_preview = (
+            f"kept={picked}/{tech_raw} "
+            f"(drop: junk={tech_drop_junk}, non_ai={tech_drop_non_ai}, "
+            f"nodate={tech_drop_nodate}, stale={tech_drop_stale})"
+        )
+        tech_tool_entry["summary_preview"] = _truncate_text(
+            _sanitize_error(tech_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        )
 
-    inserted = get_backend().insert_news(items)
+    insert_started = time.perf_counter()
+    try:
+        inserted = get_backend().insert_news(items)
+    except Exception as e:
+        insert_ms = int((time.perf_counter() - insert_started) * 1000)
+        err_text = _truncate_error(str(e))
+        insert_tool_entry = {
+            "iteration": 1,
+            "name": "insert_news",
+            "args": json.dumps({"candidates": len(items)}),
+            "duration_ms": insert_ms,
+            "result_type": "int",
+            "result_size": 0,
+            "ok": False,
+            "error": err_text,
+        }
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=trace_ts,
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="sync_error",
+            reply=f"新聞寫入失敗：{err_text}",
+            tools=[company_tool_entry, tech_tool_entry, insert_tool_entry],
+        )
+        raise
+
+    insert_ms = int((time.perf_counter() - insert_started) * 1000)
+    date_range = _compute_date_range(items)
+    insert_preview = f"candidates={len(items)}, inserted={inserted}, duplicates={len(items) - inserted}"
+    insert_tool_entry = {
+        "iteration": 1,
+        "name": "insert_news",
+        "args": json.dumps({"candidates": len(items)}),
+        "duration_ms": insert_ms,
+        "result_type": "int",
+        "result_size": inserted,
+        "ok": True,
+        "summary_preview": _truncate_text(
+            _sanitize_error(insert_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+    if date_range:
+        insert_tool_entry["date_range"] = date_range
+
+    if failed_symbols or tech_error is not None:
+        outcome = "sync_partial_error"
+    elif len(items) == 0:
+        outcome = "sync_empty"
+    else:
+        outcome = "sync_completed"
+    failed_part = ", ".join(failed_symbols) if failed_symbols else "無"
+    tech_part = "；AI 科技新聞抓取失敗" if tech_error is not None else ""
+    reply = (
+        f"同步完成：候選 {len(items)} 則、新寫入 {inserted} 則"
+        f"（日期區間 {date_range or '無'}），失敗標的：{failed_part}{tech_part}"
+    )
+    _save_pipeline_trace(
+        trace_id=trace_id,
+        trace_ts=trace_ts,
+        trace_start=trace_start,
+        user_message=user_message,
+        outcome=outcome,
+        reply=reply,
+        tools=[company_tool_entry, tech_tool_entry, insert_tool_entry],
+    )
     log.info("refresh_news: inserted %d new rows (days_back=%d)", inserted, days_back)
     return inserted
 
@@ -362,16 +620,59 @@ def generate_market_summary(days_back: int = 1) -> dict:
     the same day's date, days_back and selected news set returns the cached
     summary without calling Groq again (ADR-0006 §3 revision).
     """
+    trace_start = time.perf_counter()
+    trace_id = uuid.uuid4().hex[:12]
+    trace_ts = datetime.now(timezone.utc).isoformat()
+
+    select_started = time.perf_counter()
     news = select_news(days_back)
+    select_ms = int((time.perf_counter() - select_started) * 1000)
     selected_news = news["big7"] + news["ai"]
     date_range = _compute_date_range(selected_news)
 
+    evidence_preview = [
+        {
+            "symbol": str(it.get("symbol") or ""),
+            "published_at": to_taipei_date(it.get("published_at"))
+            or str(it.get("published_at") or ""),
+            "source": str(it.get("source") or ""),
+            "headline": _truncate_text(_sanitize_error(str(it.get("headline") or "")), 100),
+        }
+        for it in selected_news[:20]
+    ]
+    select_tool_entry: dict = {
+        "iteration": 1,
+        "name": "select_news",
+        "args": json.dumps({"days_back": days_back}),
+        "duration_ms": select_ms,
+        "result_type": "dict",
+        "result_size": len(selected_news),
+        "ok": True,
+        "evidence_preview": evidence_preview,
+    }
+    if date_range:
+        select_tool_entry["date_range"] = date_range
+
+    user_message = f"market_summary(days_back={days_back})"
+
     if not news["big7"] and not news["ai"]:
+        idx_started = time.perf_counter()
         indexes = fetch_index_quotes()
+        idx_ms = int((time.perf_counter() - idx_started) * 1000)
+        index_tool_entry = _index_quotes_tool_entry(indexes, idx_ms)
         index_block = _format_index_block(indexes) if indexes else ""
         summary = "本地儲存中沒有這個區間的科技股或 AI 新聞，請先執行新聞抓取。"
         if index_block:
             summary = f"{index_block}\n\n{summary}"
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=trace_ts,
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="no_news",
+            reply=summary,
+            tools=[select_tool_entry, index_tool_entry],
+        )
         return {"summary": summary, "news": news, "indexes": indexes, "date_range": date_range}
 
     summary_date = taipei_today().isoformat()
@@ -384,6 +685,15 @@ def generate_market_summary(days_back: int = 1) -> dict:
             "market summary cache hit (date=%s days_back=%d hash=%s), skipping Groq call",
             summary_date, days_back, news_ids_hash,
         )
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=trace_ts,
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="cache_hit",
+            reply=cached["summary"],
+            tools=[select_tool_entry],
+        )
         return {
             "summary": cached["summary"],
             "summary_id": cached.get("id"),
@@ -392,17 +702,26 @@ def generate_market_summary(days_back: int = 1) -> dict:
             "date_range": date_range,
         }
 
+    idx_started = time.perf_counter()
     indexes = fetch_index_quotes()
+    idx_ms = int((time.perf_counter() - idx_started) * 1000)
+    index_tool_entry = _index_quotes_tool_entry(indexes, idx_ms)
     index_block = _format_index_block(indexes) if indexes else ""
     index_lines = "\n".join(
         f"- {q['name']} ({q['symbol']}): 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
         for q in indexes
     ) or "（大盤數據暫時無法取得）"
+
+    stock_started = time.perf_counter()
     stock_quotes = fetch_stock_quotes(TECH_SYMBOLS)
+    stock_ms = int((time.perf_counter() - stock_started) * 1000)
+    stock_tool_entry = _stock_quotes_tool_entry(stock_quotes, stock_ms)
     stock_lines = "\n".join(
         f"- {q['symbol']}: 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
         for q in stock_quotes
     ) or "（個股報價暫時無法取得）"
+    all_tools = [select_tool_entry, index_tool_entry, stock_tool_entry]
+
     # days_back<=1 keeps the original user_content verbatim when news are fresh
     # (production's daily cron always calls this with days_back=1 via
     # push_daily_summary and pushes the result unmodified to subscribers).
@@ -437,26 +756,79 @@ def generate_market_summary(days_back: int = 1) -> dict:
         f"[科技股個股報價]\n{stock_lines}\n\n"
         f"{_format_news_block(news)}"
     )
-    response = _client().chat.completions.create(
-        model=MODEL,
-        messages=[
-            {"role": "system", "content": summary_system_prompt(days_back)},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=0.5,
-    )
+    llm_started = time.perf_counter()
+    llm_started_at = datetime.now(timezone.utc).isoformat()
+    try:
+        response = _client().chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": summary_system_prompt(days_back)},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=0.5,
+        )
+    except Exception as e:
+        llm_ms = int((time.perf_counter() - llm_started) * 1000)
+        err_text = _truncate_error(str(e))
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=trace_ts,
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="groq_error",
+            reply=f"Groq 呼叫失敗：{err_text}",
+            tools=all_tools,
+            iterations=1,
+            usage_by_iteration=[
+                {
+                    "iteration": 1,
+                    "started_at": llm_started_at,
+                    "duration_ms": llm_ms,
+                    "prompt": 0,
+                    "completion": 0,
+                    "action": "error",
+                    "event": "groq_error",
+                    "status_code": getattr(e, "status_code", None),
+                    "error": err_text,
+                }
+            ],
+        )
+        raise
+    llm_ms = int((time.perf_counter() - llm_started) * 1000)
     usage = getattr(response, "usage", None)
+    prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+    completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
     if usage:
         log.info(
             "groq usage (market summary): input=%s output=%s",
-            getattr(usage, "prompt_tokens", 0),
-            getattr(usage, "completion_tokens", 0),
+            prompt_tokens,
+            completion_tokens,
         )
     summary = (response.choices[0].message.content or "").strip()
     if index_block:
         summary = f"{index_block}\n\n{summary}"
     summary_id = backend.insert_market_summary(
         summary, news_ids, summary_date, days_back, news_ids_hash
+    )
+    _save_pipeline_trace(
+        trace_id=trace_id,
+        trace_ts=trace_ts,
+        trace_start=trace_start,
+        user_message=user_message,
+        outcome="completed",
+        reply=summary,
+        tools=all_tools,
+        iterations=1,
+        usage_by_iteration=[
+            {
+                "iteration": 1,
+                "started_at": llm_started_at,
+                "duration_ms": llm_ms,
+                "prompt": prompt_tokens,
+                "completion": completion_tokens,
+                "action": "final_reply",
+            }
+        ],
     )
     return {
         "summary": summary,
@@ -482,9 +854,35 @@ def push_daily_summary(refresh: bool = True) -> None:
 
     Skips entirely (no refresh, no generation, no push) on days the US
     market didn't trade — see `_is_trading_day()`."""
+    trace_start = time.perf_counter()
+    trace_id = uuid.uuid4().hex[:12]
+    user_message = "push_daily_summary"
+
     ny_date = _ny_today()
-    if not _is_trading_day(ny_date):
+    check_started = time.perf_counter()
+    trading_day = _is_trading_day(ny_date)
+    check_ms = int((time.perf_counter() - check_started) * 1000)
+    check_tool_entry = {
+        "iteration": 1,
+        "name": "check_trading_day",
+        "args": json.dumps({"ny_date": ny_date.isoformat()}),
+        "duration_ms": check_ms,
+        "result_type": "bool",
+        "result_size": 1 if trading_day else 0,
+        "ok": True,
+        "summary_preview": f"ny_date={ny_date.isoformat()}, trading_day={trading_day}",
+    }
+    if not trading_day:
         log.info("not a US trading day, skip market summary (ny_date=%s)", ny_date.isoformat())
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="non_trading_day",
+            reply=f"非美股交易日（{ny_date.isoformat()}），跳過每日摘要與推播。",
+            tools=[check_tool_entry],
+        )
         return
     if refresh:
         refresh_news(days_back=1)
@@ -493,25 +891,102 @@ def push_daily_summary(refresh: bool = True) -> None:
     summary_date = taipei_today().isoformat()
     if not result["news"]["big7"] and not result["news"]["ai"]:
         log.info("no news to summarize, skip push (date=%s)", summary_date)
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="push_no_news",
+            reply=f"當日無科技股或 AI 新聞（{summary_date}），跳過推播。",
+            tools=[check_tool_entry],
+        )
         return
 
     subscribers = get_all_active()
     if not subscribers:
         log.info("no active subscribers, skip push (date=%s)", summary_date)
+        push_tool_entry = {
+            "iteration": 1,
+            "name": "push_subscribers",
+            "args": json.dumps({"summary_date": summary_date, "total": 0}),
+            "duration_ms": 0,
+            "result_type": "dict",
+            "result_size": 0,
+            "ok": True,
+            "summary_preview": "total=0, sent=0, already_notified=0, failed=0",
+        }
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="push_no_subscribers",
+            reply=f"目前無活躍訂閱者（{summary_date}），跳過推播。",
+            tools=[check_tool_entry, push_tool_entry],
+        )
         return
 
     backend = get_backend()
+    push_started = time.perf_counter()
+    total = len(subscribers)
     sent = 0
+    already_notified = 0
+    failed = 0
+    first_error: str | None = None
     for chat_id in subscribers:
         if backend.summary_notified(chat_id, summary_date):
+            already_notified += 1
             continue
         try:
             send_message(chat_id, result["summary"])
-        except Exception:
+        except Exception as e:
             log.exception("failed to push market summary to %s", chat_id)
+            failed += 1
+            if first_error is None:
+                first_error = _truncate_error(str(e))
             continue
         backend.mark_summary_notified(chat_id, summary_date)
         sent += 1
+    push_ms = int((time.perf_counter() - push_started) * 1000)
+
+    push_tool_entry = {
+        "iteration": 1,
+        "name": "push_subscribers",
+        "args": json.dumps({"summary_date": summary_date, "total": total}),
+        "duration_ms": push_ms,
+        "result_type": "dict",
+        "result_size": sent,
+        "ok": failed == 0,
+        "summary_preview": (
+            f"total={total}, sent={sent}, "
+            f"already_notified={already_notified}, failed={failed}"
+        ),
+    }
+    if first_error is not None:
+        push_tool_entry["error"] = first_error
+    if result.get("date_range"):
+        push_tool_entry["date_range"] = result["date_range"]
+
+    if failed > 0:
+        outcome = "push_partial_error"
+    elif sent == 0 and already_notified == total:
+        outcome = "push_already_notified"
+    else:
+        outcome = "push_completed"
+    reply = (
+        f"推播結果（{summary_date}，新聞區間 {result.get('date_range') or '無'}）："
+        f"成功 {sent} / 已通知跳過 {already_notified} / 失敗 {failed}"
+        f"（共 {total} 位活躍訂閱者）"
+    )
+    _save_pipeline_trace(
+        trace_id=trace_id,
+        trace_ts=datetime.now(timezone.utc).isoformat(),
+        trace_start=trace_start,
+        user_message=user_message,
+        outcome=outcome,
+        reply=reply,
+        tools=[check_tool_entry, push_tool_entry],
+    )
     log.info("push_daily_summary: pushed to %d/%d active subscribers", sent, len(subscribers))
 
 

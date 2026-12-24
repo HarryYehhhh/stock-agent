@@ -879,3 +879,526 @@ def test_push_daily_summary_logs_skip_with_ny_date_not_system_today(local_store,
         for r in caplog.records
     )
     assert not any(date.today().isoformat() in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# generate_market_summary() request trace observability (all 3 exit paths)
+# ---------------------------------------------------------------------------
+
+
+def test_generate_market_summary_saves_trace_on_completed_and_cache_hit(
+    local_store, mock_finnhub, mock_groq, mock_quotes
+):
+    from agent.db.backend import get_backend
+
+    ms.refresh_news(days_back=1)
+    mock_groq.chat.completions.create.return_value = _text_response("*📊 科技股動態* 摘要內容")
+
+    out1 = ms.generate_market_summary(days_back=1)
+    out2 = ms.generate_market_summary(days_back=1)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 3
+
+    # list_traces returns newest first: [cache_hit, completed, sync_completed]
+    cache_trace, completed_trace, sync_trace = traces[0], traces[1], traces[2]
+    assert sync_trace["outcome"] == "sync_completed"
+
+    assert completed_trace["chat_id"] == "__market_summary__"
+    assert completed_trace["outcome"] == "completed"
+    assert completed_trace["user_message"] == "market_summary(days_back=1)"
+    assert completed_trace["fast_path"] is False
+    assert completed_trace["iterations"] == 1
+    assert completed_trace["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 20,
+        "total_tokens": 30,
+    }
+    assert len(completed_trace["usage_by_iteration"]) == 1
+    u = completed_trace["usage_by_iteration"][0]
+    assert u["iteration"] == 1
+    assert datetime.fromisoformat(u["started_at"]).tzinfo is not None
+    assert u["duration_ms"] >= 0
+    assert u["prompt"] == 10
+    assert u["completion"] == 20
+    assert u["action"] == "final_reply"
+    assert completed_trace["reply"] == out1["summary"]
+    assert completed_trace["reply_char_count"] == len(out1["summary"])
+    assert [t["name"] for t in completed_trace["tools"]] == [
+        "select_news",
+        "fetch_index_quotes",
+        "fetch_stock_quotes",
+    ]
+    select_tool, index_tool, stock_tool = completed_trace["tools"]
+    assert select_tool["ok"] is True
+    assert select_tool["date_range"] == "2027-01-15"
+    # Capped at 20 items even though 12 tech symbols * 2 + 1 AI > 20
+    assert len(select_tool["evidence_preview"]) == 20
+    assert all(len(it["headline"]) <= 100 for it in select_tool["evidence_preview"])
+    assert all(
+        {"symbol", "published_at", "source", "headline"} <= set(it.keys())
+        for it in select_tool["evidence_preview"]
+    )
+    assert index_tool["args"] == "{}"
+    assert index_tool["result_type"] == "list"
+    assert index_tool["result_size"] == 4
+    assert index_tool["ok"] is True
+    assert "SPY 742.09 (-0.16%)" in index_tool["summary_preview"]
+    assert len(index_tool["summary_preview"]) <= 200
+    assert json.loads(stock_tool["args"]) == {"symbols": len(ms.TECH_SYMBOLS)}
+    assert stock_tool["result_type"] == "list"
+    assert stock_tool["result_size"] == len(ms.TECH_SYMBOLS)
+    assert stock_tool["ok"] is True
+    assert stock_tool["summary_preview"] == f"{len(ms.TECH_SYMBOLS)}/{len(ms.TECH_SYMBOLS)}"
+
+    assert cache_trace["chat_id"] == "__market_summary__"
+    assert cache_trace["outcome"] == "cache_hit"
+    assert cache_trace["iterations"] == 0
+    assert cache_trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert cache_trace["usage_by_iteration"] == []
+    assert cache_trace["reply"] == out2["summary"]
+    assert cache_trace["reply_char_count"] == len(out2["summary"])
+    assert [t["name"] for t in cache_trace["tools"]] == ["select_news"]
+    assert len(cache_trace["tools"][0]["evidence_preview"]) == 20
+
+
+def test_generate_market_summary_saves_trace_on_no_news(local_store, mock_groq, mock_quotes):
+    from agent.db.backend import get_backend
+
+    out = ms.generate_market_summary(days_back=2)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["chat_id"] == "__market_summary__"
+    assert trace["outcome"] == "no_news"
+    assert trace["user_message"] == "market_summary(days_back=2)"
+    assert trace["iterations"] == 0
+    assert trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert trace["usage_by_iteration"] == []
+    assert [t["name"] for t in trace["tools"]] == ["select_news", "fetch_index_quotes"]
+    assert trace["tools"][0]["evidence_preview"] == []
+    assert trace["tools"][1]["result_size"] == 4
+    assert trace["tools"][1]["ok"] is True
+    assert trace["reply"] == out["summary"]
+    assert trace["reply_char_count"] == len(out["summary"])
+
+
+def test_generate_market_summary_survives_save_trace_failure(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch, caplog
+):
+    from agent.db.backend import get_backend
+
+    ms.refresh_news(days_back=1)
+    mock_groq.chat.completions.create.return_value = _text_response("正常摘要")
+
+    def boom(_trace):
+        raise RuntimeError("trace store down")
+
+    monkeypatch.setattr(get_backend(), "save_trace", boom)
+
+    with caplog.at_level(logging.WARNING):
+        out = ms.generate_market_summary(days_back=1)
+
+    assert out["summary"].endswith("正常摘要")
+    assert any("save_trace failed" in r.message for r in caplog.records)
+
+
+def test_generate_market_summary_saves_trace_with_missing_stock_quotes(
+    local_store, mock_finnhub, mock_groq, monkeypatch
+):
+    from agent.db.backend import get_backend
+
+    def flaky_quote(symbol):
+        if symbol == "AMD":
+            raise RuntimeError("finnhub down")
+        return {"current_price": 100.0, "change_percent": 1.0}
+
+    monkeypatch.setattr(ms, "get_quote", flaky_quote)
+    ms.refresh_news(days_back=1)
+    mock_groq.chat.completions.create.return_value = _text_response("摘要內容")
+
+    ms.generate_market_summary(days_back=1)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    completed = next(t for t in traces if t["outcome"] == "completed")
+    stock_tool = next(t for t in completed["tools"] if t["name"] == "fetch_stock_quotes")
+    assert stock_tool["result_size"] == 11
+    assert stock_tool["ok"] is True
+    assert "11/12" in stock_tool["summary_preview"]
+    assert "missing: AMD" in stock_tool["summary_preview"]
+
+
+def test_generate_market_summary_saves_trace_groq_error_and_reraises(
+    local_store, mock_finnhub, mock_groq, mock_quotes
+):
+    from agent.db.backend import get_backend
+
+    ms.refresh_news(days_back=1)
+
+    class _FakeGroqError(RuntimeError):
+        status_code = 503
+
+    mock_groq.chat.completions.create.side_effect = _FakeGroqError(
+        "service unavailable https://api.groq.com?token=secret_groq_key"
+    )
+
+    with pytest.raises(_FakeGroqError):
+        ms.generate_market_summary(days_back=1)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    err_trace = next(t for t in traces if t["outcome"] == "groq_error")
+    assert err_trace["user_message"] == "market_summary(days_back=1)"
+    assert err_trace["iterations"] == 1
+    assert err_trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert [t["name"] for t in err_trace["tools"]] == [
+        "select_news",
+        "fetch_index_quotes",
+        "fetch_stock_quotes",
+    ]
+    assert len(err_trace["usage_by_iteration"]) == 1
+    u = err_trace["usage_by_iteration"][0]
+    assert u["iteration"] == 1
+    assert datetime.fromisoformat(u["started_at"]).tzinfo is not None
+    assert u["duration_ms"] >= 0
+    assert u["action"] == "error"
+    assert u["event"] == "groq_error"
+    assert u["status_code"] == 503
+    assert "secret_groq_key" not in u["error"]
+    assert "token=***" in u["error"]
+    assert err_trace["reply"].startswith("Groq 呼叫失敗：")
+    assert "secret_groq_key" not in err_trace["reply"]
+
+
+def test_generate_market_summary_sanitizes_evidence_preview_headline(
+    local_store, mock_groq, mock_quotes, monkeypatch
+):
+    from agent.db.backend import get_backend
+
+    def fake_company_news(symbol, date_from, date_to):
+        if symbol != "AAPL":
+            return []
+        return [
+            {
+                "headline": "Apple update https://finnhub.io/x?token=super_secret_token&a=1 " + "x" * 120,
+                "summary": "s",
+                "datetime": 1_800_000_000,
+                "source": "Reuters",
+            }
+        ]
+
+    monkeypatch.setattr(ms, "_fetch_company_news", fake_company_news)
+    monkeypatch.setattr(ms, "_fetch_tech_news", lambda: [])
+    mock_groq.chat.completions.create.return_value = _text_response("摘要")
+
+    ms.refresh_news(days_back=1)
+    ms.generate_market_summary(days_back=1)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    completed = next(t for t in traces if t["outcome"] == "completed")
+    ev = completed["tools"][0]["evidence_preview"][0]
+    assert "super_secret_token" not in ev["headline"]
+    assert "token=***" in ev["headline"]
+    assert len(ev["headline"]) <= 100
+
+
+# ---------------------------------------------------------------------------
+# refresh_news() trace observability
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_news_saves_trace_sync_completed_with_filter_drop_counts(
+    local_store, monkeypatch
+):
+    from agent.db.backend import get_backend
+
+    def fake_company_news(symbol, date_from, date_to):
+        if symbol != "AAPL":
+            return []
+        return [
+            {"headline": "Apple launches new chip", "summary": "s", "datetime": 1_800_000_000},
+            {"headline": "", "summary": "junk empty", "datetime": 1_800_000_000},
+            {"headline": "Intel earnings surprise", "summary": "irrel", "datetime": 1_800_000_000},
+            {"headline": "Apple missing date", "summary": "s", "datetime": None},
+            {"headline": "Apple ancient story", "summary": "s", "datetime": 1_000_000_000},
+        ]
+
+    def fake_tech_news():
+        return [
+            {"headline": "OpenAI unveils new model", "summary": "AI", "datetime": 1_800_000_000},
+            {"headline": "", "summary": "junk", "datetime": 1_800_000_000},
+            {"headline": "Retail sales rise", "summary": "no keyword", "datetime": 1_800_000_000},
+            {"headline": "AI story missing date", "summary": "AI", "datetime": None},
+            {"headline": "AI ancient story", "summary": "AI", "datetime": 1_000_000_000},
+        ]
+
+    monkeypatch.setattr(ms, "_fetch_company_news", fake_company_news)
+    monkeypatch.setattr(ms, "_fetch_tech_news", fake_tech_news)
+
+    inserted = ms.refresh_news(days_back=1)
+    assert inserted == 2
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["outcome"] == "sync_completed"
+    assert trace["user_message"] == "refresh_news(days_back=1)"
+    assert trace["iterations"] == 0
+    assert trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert trace["usage_by_iteration"] == []
+    assert [t["name"] for t in trace["tools"]] == [
+        "fetch_company_news",
+        "fetch_tech_news",
+        "insert_news",
+    ]
+    comp_t, tech_t, ins_t = trace["tools"]
+    assert comp_t["ok"] is True
+    assert comp_t["result_size"] == 1
+    assert "ok=12/12" in comp_t["summary_preview"]
+    assert "kept=1/5" in comp_t["summary_preview"]
+    assert "junk=1" in comp_t["summary_preview"]
+    assert "irrel=1" in comp_t["summary_preview"]
+    assert "nodate=1" in comp_t["summary_preview"]
+    assert "stale=1" in comp_t["summary_preview"]
+
+    assert tech_t["ok"] is True
+    assert tech_t["result_size"] == 1
+    assert "kept=1/5" in tech_t["summary_preview"]
+    assert "junk=1" in tech_t["summary_preview"]
+    assert "non_ai=1" in tech_t["summary_preview"]
+    assert "nodate=1" in tech_t["summary_preview"]
+    assert "stale=1" in tech_t["summary_preview"]
+
+    assert ins_t["ok"] is True
+    assert ins_t["result_size"] == 2
+    assert ins_t["result_type"] == "int"
+    assert ins_t["date_range"] == "2027-01-15"
+    assert ins_t["summary_preview"] == "candidates=2, inserted=2, duplicates=0"
+    assert "候選 2 則" in trace["reply"]
+    assert "新寫入 2 則" in trace["reply"]
+
+
+def test_refresh_news_saves_trace_sync_empty(local_store, monkeypatch):
+    from agent.db.backend import get_backend
+
+    monkeypatch.setattr(ms, "_fetch_company_news", lambda *a, **k: [])
+    monkeypatch.setattr(ms, "_fetch_tech_news", lambda: [])
+
+    assert ms.refresh_news(days_back=1) == 0
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["outcome"] == "sync_empty"
+    assert all(t["ok"] is True for t in trace["tools"])
+    assert trace["tools"][2]["summary_preview"] == "candidates=0, inserted=0, duplicates=0"
+
+
+def test_refresh_news_saves_trace_sync_partial_error_symbol_and_tech(local_store, monkeypatch):
+    from agent.db.backend import get_backend
+
+    def fake_company_news(symbol, date_from, date_to):
+        if symbol == "AAPL":
+            raise RuntimeError("HTTP 429 https://finnhub.io/company-news?token=secret_finnhub_1")
+        return [{"headline": f"{symbol} story", "summary": "s", "datetime": 1_800_000_000}]
+
+    def fake_tech_news():
+        raise RuntimeError("HTTP 500 https://finnhub.io/news?token=secret_finnhub_2")
+
+    monkeypatch.setattr(ms, "_fetch_company_news", fake_company_news)
+    monkeypatch.setattr(ms, "_fetch_tech_news", fake_tech_news)
+
+    inserted = ms.refresh_news(days_back=1)
+    assert inserted == len(ms.TECH_SYMBOLS) - 1
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    trace = traces[0]
+    assert trace["outcome"] == "sync_partial_error"
+    comp_t, tech_t, ins_t = trace["tools"]
+    assert comp_t["ok"] is False
+    assert "AAPL" in comp_t["summary_preview"]
+    assert "secret_finnhub_1" not in comp_t["error"]
+    assert "token=***" in comp_t["error"]
+    assert len(comp_t["error"]) <= 300
+    assert tech_t["ok"] is False
+    assert "secret_finnhub_2" not in tech_t["error"]
+    assert "token=***" in tech_t["error"]
+    assert ins_t["ok"] is True
+    assert "AAPL" in trace["reply"]
+
+
+def test_refresh_news_saves_trace_sync_error_and_reraises_on_insert_failure(
+    local_store, mock_finnhub, monkeypatch
+):
+    from agent.db.backend import get_backend
+
+    def boom_insert(_items):
+        raise RuntimeError("sqlite locked token=db_secret")
+
+    monkeypatch.setattr(get_backend(), "insert_news", boom_insert)
+
+    with pytest.raises(RuntimeError, match="sqlite locked"):
+        ms.refresh_news(days_back=1)
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["outcome"] == "sync_error"
+    ins_t = trace["tools"][2]
+    assert ins_t["name"] == "insert_news"
+    assert ins_t["ok"] is False
+    assert "db_secret" not in ins_t["error"]
+    assert "token=***" in ins_t["error"]
+    assert trace["reply"].startswith("新聞寫入失敗：")
+    assert "db_secret" not in trace["reply"]
+
+
+def test_refresh_news_survives_save_trace_failure(
+    local_store, mock_finnhub, monkeypatch, caplog
+):
+    from agent.db.backend import get_backend
+
+    monkeypatch.setattr(
+        get_backend(), "save_trace", MagicMock(side_effect=RuntimeError("trace down"))
+    )
+
+    with caplog.at_level(logging.WARNING):
+        inserted = ms.refresh_news(days_back=1)
+
+    assert inserted > 0
+    assert any("save_trace failed" in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# push_daily_summary() trace observability (all 6 branches)
+# ---------------------------------------------------------------------------
+
+
+def test_push_daily_summary_saves_trace_non_trading_day(local_store, monkeypatch):
+    from agent.db.backend import get_backend
+
+    monkeypatch.setattr(ms, "_ny_today", lambda: date(2026, 12, 25))
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
+
+    ms.push_daily_summary()
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["outcome"] == "non_trading_day"
+    assert trace["user_message"] == "push_daily_summary"
+    assert trace["iterations"] == 0
+    assert trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert [t["name"] for t in trace["tools"]] == ["check_trading_day"]
+    chk = trace["tools"][0]
+    assert json.loads(chk["args"]) == {"ny_date": "2026-12-25"}
+    assert chk["result_type"] == "bool"
+    assert chk["result_size"] == 0
+    assert chk["ok"] is True
+    assert "2026-12-25" in trace["reply"]
+
+
+def test_push_daily_summary_saves_trace_push_no_news(
+    local_store, mock_groq, mock_quotes, monkeypatch
+):
+    from agent.db.backend import get_backend
+
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: True)
+    monkeypatch.setattr(ms, "_fetch_company_news", lambda *a, **k: [])
+    monkeypatch.setattr(ms, "_fetch_tech_news", lambda: [])
+
+    ms.push_daily_summary()
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    push_trace = next(t for t in traces if t["user_message"] == "push_daily_summary")
+    assert push_trace["outcome"] == "push_no_news"
+    assert [t["name"] for t in push_trace["tools"]] == ["check_trading_day"]
+    assert push_trace["tools"][0]["result_size"] == 1
+
+
+def test_push_daily_summary_saves_trace_push_no_subscribers(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    from agent.db.backend import get_backend
+
+    mock_groq.chat.completions.create.return_value = _text_response("摘要內容")
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: True)
+    monkeypatch.setattr(ms, "send_message", MagicMock())
+
+    ms.push_daily_summary()
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    push_trace = next(t for t in traces if t["user_message"] == "push_daily_summary")
+    assert push_trace["outcome"] == "push_no_subscribers"
+    assert [t["name"] for t in push_trace["tools"]] == [
+        "check_trading_day",
+        "push_subscribers",
+    ]
+    push_tool = push_trace["tools"][1]
+    assert push_tool["ok"] is True
+    assert push_tool["result_size"] == 0
+    assert push_tool["summary_preview"] == "total=0, sent=0, already_notified=0, failed=0"
+
+
+def test_push_daily_summary_saves_trace_completed_and_already_notified(push_mocks):
+    from agent.db.backend import get_backend
+
+    ms.push_daily_summary()
+    ms.push_daily_summary()
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    push_traces = [t for t in traces if t["user_message"] == "push_daily_summary"]
+    assert len(push_traces) == 2
+    # Newest first: [push_already_notified, push_completed]
+    second_trace, first_trace = push_traces[0], push_traces[1]
+
+    assert first_trace["outcome"] == "push_completed"
+    first_push_tool = first_trace["tools"][1]
+    assert first_push_tool["ok"] is True
+    assert first_push_tool["result_size"] == 2
+    assert first_push_tool["summary_preview"] == "total=2, sent=2, already_notified=0, failed=0"
+    assert first_push_tool["date_range"] == "2027-01-15"
+    assert "成功 2 / 已通知跳過 0 / 失敗 0" in first_trace["reply"]
+
+    assert second_trace["outcome"] == "push_already_notified"
+    second_push_tool = second_trace["tools"][1]
+    assert second_push_tool["ok"] is True
+    assert second_push_tool["result_size"] == 0
+    assert second_push_tool["summary_preview"] == "total=2, sent=0, already_notified=2, failed=0"
+
+
+def test_push_daily_summary_saves_trace_partial_error_and_sanitizes_bot_token(push_mocks):
+    from agent.db.backend import get_backend
+
+    push_mocks["send"].side_effect = [
+        RuntimeError("403 for https://api.telegram.org/bot123456:SECRET_BOT_TOK/sendMessage"),
+        None,
+    ]
+
+    ms.push_daily_summary()
+
+    assert push_mocks["send"].call_count == 2
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    push_trace = next(t for t in traces if t["user_message"] == "push_daily_summary")
+    assert push_trace["outcome"] == "push_partial_error"
+    push_tool = push_trace["tools"][1]
+    assert push_tool["ok"] is False
+    assert push_tool["result_size"] == 1
+    assert push_tool["summary_preview"] == "total=2, sent=1, already_notified=0, failed=1"
+    assert "SECRET_BOT_TOK" not in push_tool["error"]
+    assert "bot***" in push_tool["error"]
+    assert "成功 1 / 已通知跳過 0 / 失敗 1" in push_trace["reply"]
+
+
+def test_push_daily_summary_survives_save_trace_failure(push_mocks, monkeypatch, caplog):
+    from agent.db.backend import get_backend
+
+    monkeypatch.setattr(
+        get_backend(), "save_trace", MagicMock(side_effect=RuntimeError("trace down"))
+    )
+
+    with caplog.at_level(logging.WARNING):
+        ms.push_daily_summary()
+
+    assert push_mocks["send"].call_count == 2
+    assert any("save_trace failed" in r.message for r in caplog.records)
