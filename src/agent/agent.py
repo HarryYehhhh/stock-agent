@@ -37,6 +37,7 @@ TRACE_MAX_HEADLINE_CHARS = 120
 TRACE_MAX_SUMMARY_PREVIEW_CHARS = 200
 
 _TOKEN_RE = re.compile(r"token=[^&\s]+")
+_BOT_TOKEN_RE = re.compile(r"(?<=api\.telegram\.org/bot)[^/\s'\"]+|(?<=/bot)\d+:[^/\s'\"]+")
 
 # --- Playbook pre-injection (ADR-0009) ---
 # top_k=2 per spec/contract: at most the two best-matching playbook sections
@@ -133,7 +134,7 @@ def _build_playbook_context(hits: list[tuple[Section, float]]) -> str:
 
 
 def _sanitize_error(msg: str) -> str:
-    return _TOKEN_RE.sub("token=***", msg)
+    return _BOT_TOKEN_RE.sub("***", _TOKEN_RE.sub("token=***", msg))
 
 
 def _truncate_text(text: str, max_chars: int) -> str:

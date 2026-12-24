@@ -111,6 +111,15 @@ def test_sanitize_error_no_token_unchanged():
     assert agent_module._sanitize_error(msg) == msg
 
 
+def test_sanitize_error_removes_telegram_bot_token():
+    msg = "Client error '403 Forbidden' for url 'https://api.telegram.org/bot123456:ABC_secret/sendMessage'"
+    sanitized = agent_module._sanitize_error(msg)
+    assert "123456:ABC_secret" not in sanitized
+    assert "https://api.telegram.org/bot***/sendMessage" in sanitized
+    # Unrelated paths starting with /bot (like /bottom) must stay intact
+    assert agent_module._sanitize_error("GET https://example.com/bottom") == "GET https://example.com/bottom"
+
+
 def test_build_history_maps_roles():
     history = [
         {"role": "user", "content": "hi"},

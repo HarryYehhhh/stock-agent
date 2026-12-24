@@ -529,3 +529,257 @@ def test_total_llm_ms_and_list_ts_edge_cases():
         )
         == "2026-12-23T19:36:40+00:00"
     )
+
+
+def _pipeline_trace(
+    *,
+    trace_id: str,
+    ts: str,
+    outcome: str,
+    user_message: str,
+    tools: list[dict],
+    iterations: int = 0,
+    usage_by_iteration: list[dict] | None = None,
+    reply: str = "ok",
+) -> dict:
+    return {
+        "chat_id": "__market_summary__",
+        "ts": ts,
+        "trace_id": trace_id,
+        "user_message": user_message,
+        "fast_path": False,
+        "playbook_hits": [],
+        "history_msg_count": 0,
+        "history_char_count": 0,
+        "tools": tools,
+        "iterations": iterations,
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "usage_by_iteration": usage_by_iteration or [],
+        "total_ms": 120,
+        "outcome": outcome,
+        "reply": reply,
+        "reply_char_count": len(reply),
+        "model": "openai/gpt-oss-120b",
+        "ttl": 1234567890,
+        "bucket": "trace",
+    }
+
+
+def test_list_market_summary_full_lifecycle_alignment(local_store, capsys):
+    backend = get_backend()
+    samples = [
+        ("ms-sync", "2026-12-24T00:00:00+00:00", "sync_completed", "refresh_news(days_back=1)", 0, []),
+        ("ms-hol", "2026-12-24T01:00:00+00:00", "non_trading_day", "push_daily_summary", 0, []),
+        (
+            "ms-gerr",
+            "2026-12-24T02:00:00+00:00",
+            "groq_error",
+            "market_summary(days_back=1)",
+            1,
+            [
+                {
+                    "iteration": 1,
+                    "started_at": "2026-12-24T02:00:01+00:00",
+                    "duration_ms": 250,
+                    "prompt": 0,
+                    "completion": 0,
+                    "action": "error",
+                    "event": "groq_error",
+                    "status_code": 503,
+                    "error": "service unavailable",
+                }
+            ],
+        ),
+        ("ms-pok", "2026-12-24T02:01:00+00:00", "push_completed", "push_daily_summary", 0, []),
+        ("ms-pperr", "2026-12-24T02:02:00+00:00", "push_partial_error", "push_daily_summary", 0, []),
+    ]
+    for tid, ts, outcome, umsg, iters, ubi in samples:
+        backend.save_trace(
+            _pipeline_trace(
+                trace_id=tid,
+                ts=ts,
+                outcome=outcome,
+                user_message=umsg,
+                tools=[],
+                iterations=iters,
+                usage_by_iteration=ubi,
+            )
+        )
+
+    assert _run(["list", "--chat-id", "__market_summary__"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 6  # header + 5 rows
+    # Every row aligns its total_ms column ("120") at the exact same character index
+    header = lines[0]
+    total_ms_end = header.index("total_ms") + len("total_ms")
+    for row in lines[1:]:
+        assert row[total_ms_end - 3 : total_ms_end] == "120"
+    joined = "\n".join(lines)
+    for outcome in ("sync_completed", "non_trading_day", "groq_error", "push_completed", "push_partial_error"):
+        assert outcome in joined
+    # groq_error row displays its Taipei llm_start (10:00:01) and llm_ms (250)
+    groq_row = next(line for line in lines if "ms-gerr" in line)
+    assert "2026-12-24 10:00:01" in groq_row
+    assert "250" in groq_row
+
+
+def test_show_renders_sync_completed_groq_error_and_push_partial_error_receipts(local_store, capsys):
+    backend = get_backend()
+    backend.save_trace(
+        _pipeline_trace(
+            trace_id="sync-1",
+            ts="2026-12-24T00:00:00+00:00",
+            outcome="sync_completed",
+            user_message="refresh_news(days_back=1)",
+            tools=[
+                {
+                    "iteration": 1,
+                    "name": "fetch_company_news",
+                    "args": '{"symbols": 12}',
+                    "duration_ms": 50,
+                    "result_type": "list",
+                    "result_size": 10,
+                    "ok": True,
+                    "summary_preview": "ok=12/12, kept=10/12 (drop: junk=1, irrel=1, nodate=0, stale=0)",
+                },
+                {
+                    "iteration": 1,
+                    "name": "fetch_tech_news",
+                    "args": '{"date_from": "2026-12-23"}',
+                    "duration_ms": 20,
+                    "result_type": "list",
+                    "result_size": 2,
+                    "ok": True,
+                    "summary_preview": "kept=2/5 (drop: junk=0, non_ai=3, nodate=0, stale=0)",
+                },
+                {
+                    "iteration": 1,
+                    "name": "insert_news",
+                    "args": '{"candidates": 12}',
+                    "duration_ms": 5,
+                    "result_type": "int",
+                    "result_size": 12,
+                    "ok": True,
+                    "date_range": "2026-12-24",
+                    "summary_preview": "candidates=12, inserted=12, duplicates=0",
+                },
+            ],
+            reply="同步完成：候選 12 則、新寫入 12 則（日期區間 2026-12-24），失敗標的：無",
+        )
+    )
+    backend.save_trace(
+        _pipeline_trace(
+            trace_id="gerr-1",
+            ts="2026-12-24T02:00:00+00:00",
+            outcome="groq_error",
+            user_message="market_summary(days_back=1)",
+            iterations=1,
+            usage_by_iteration=[
+                {
+                    "iteration": 1,
+                    "started_at": "2026-12-24T02:00:01+00:00",
+                    "duration_ms": 310,
+                    "prompt": 0,
+                    "completion": 0,
+                    "action": "error",
+                    "event": "groq_error",
+                    "status_code": 503,
+                    "error": "service unavailable",
+                }
+            ],
+            tools=[
+                {
+                    "iteration": 1,
+                    "name": "select_news",
+                    "args": '{"days_back": 1}',
+                    "duration_ms": 3,
+                    "result_type": "dict",
+                    "result_size": 5,
+                    "ok": True,
+                    "date_range": "2026-12-24",
+                    "evidence_preview": [],
+                },
+                {
+                    "iteration": 1,
+                    "name": "fetch_index_quotes",
+                    "args": "{}",
+                    "duration_ms": 20,
+                    "result_type": "list",
+                    "result_size": 4,
+                    "ok": True,
+                    "summary_preview": "SPY 742.09 (-0.16%)",
+                },
+                {
+                    "iteration": 1,
+                    "name": "fetch_stock_quotes",
+                    "args": '{"symbols": 12}',
+                    "duration_ms": 40,
+                    "result_type": "list",
+                    "result_size": 12,
+                    "ok": True,
+                    "summary_preview": "12/12",
+                },
+            ],
+            reply="Groq 呼叫失敗：service unavailable",
+        )
+    )
+    backend.save_trace(
+        _pipeline_trace(
+            trace_id="pperr-1",
+            ts="2026-12-24T02:02:00+00:00",
+            outcome="push_partial_error",
+            user_message="push_daily_summary",
+            tools=[
+                {
+                    "iteration": 1,
+                    "name": "check_trading_day",
+                    "args": '{"ny_date": "2026-12-23"}',
+                    "duration_ms": 2,
+                    "result_type": "bool",
+                    "result_size": 1,
+                    "ok": True,
+                    "summary_preview": "ny_date=2026-12-23, trading_day=True",
+                },
+                {
+                    "iteration": 1,
+                    "name": "push_subscribers",
+                    "args": '{"summary_date": "2026-12-24", "total": 2}',
+                    "duration_ms": 35,
+                    "result_type": "dict",
+                    "result_size": 1,
+                    "ok": False,
+                    "date_range": "2026-12-24",
+                    "summary_preview": "total=2, sent=1, already_notified=0, failed=1",
+                    "error": "403 Forbidden",
+                },
+            ],
+            reply="推播結果（2026-12-24，新聞區間 2026-12-24）：成功 1 / 已通知跳過 0 / 失敗 1（共 2 位活躍訂閱者）",
+        )
+    )
+
+    assert _run(["show", "sync-1"]) == 0
+    sync_out = capsys.readouterr().out
+    assert "#1 (no LLM call)" in sync_out
+    assert "fetch_company_news" in sync_out
+    assert "fetch_tech_news" in sync_out
+    assert "insert_news" in sync_out
+    assert "date_range: 2026-12-24" in sync_out
+    assert "preview: candidates=12, inserted=12, duplicates=0" in sync_out
+
+    assert _run(["show", "gerr-1"]) == 0
+    gerr_out = capsys.readouterr().out
+    assert "#1 LLM ERROR @ 2026-12-24 10:00:01 (310ms | groq_error status=503) service unavailable" in gerr_out
+    assert "select_news" in gerr_out
+    assert "fetch_index_quotes" in gerr_out
+    assert "fetch_stock_quotes" in gerr_out
+    assert "preview: SPY 742.09 (-0.16%)" in gerr_out
+    assert "preview: 12/12" in gerr_out
+
+    assert _run(["show", "pperr-1"]) == 0
+    pperr_out = capsys.readouterr().out
+    assert "#1 (no LLM call)" in pperr_out
+    assert "check_trading_day" in pperr_out
+    assert "push_subscribers" in pperr_out
+    assert "-> FAIL" in pperr_out
+    assert "preview: total=2, sent=1, already_notified=0, failed=1" in pperr_out
+    assert "error: 403 Forbidden" in pperr_out
