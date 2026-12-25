@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Workflow 視覺化與 Trace 觀測台 · Stock Agent</title>
+  <link rel="stylesheet" href="/workflows/assets/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Stock Agent · Workflow &amp; Trace 觀測台</h1>
+          <p class="brand-subtitle">三大核心管線程式碼藍圖與唯讀執行收據（Asia/Taipei UTC+8）</p>
+        </div>
+      </div>
+
+      <nav class="task-tabs" role="tablist" aria-label="核心任務藍圖切換" id="task-tabs"></nav>
+
+      <div class="topbar-env">
+        <span class="env-badge env-loading" id="env-badge" title="資料來源環境">偵測環境中...</span>
+        <span class="readonly-pill" id="readonly-pill" title="本介面純唯讀，不觸發任何同步或推播">READ-ONLY</span>
+      </div>
+    </header>
+
+    <div class="offline-banner hidden" id="offline-banner" role="status">
+      <span class="offline-dot" aria-hidden="true"></span>
+      <span id="offline-message">目前為離線純藍圖模式（API 不可達），仍可自由檢視三大任務流程與節點說明。</span>
+      <button type="button" class="btn btn-sm" id="retry-connect-btn">重試連線</button>
+    </div>
+
+    <main class="main-content">
+      <!-- Top half: Interactive Workflow Diagram + Node Inspector -->
+      <section class="panel workflow-section" aria-label="任務流程藍圖">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 id="workflow-title">每日新聞摘要</h2>
+            <p class="panel-subtitle" id="workflow-subtitle"></p>
+          </div>
+
+          <div class="workflow-controls">
+            <div class="legend" aria-label="節點狀態圖例">
+              <span class="legend-item"><span class="dot dot-success"></span>成功執行</span>
+              <span class="legend-item"><span class="dot dot-early-stop"></span>早停 / 快取命中</span>
+              <span class="legend-item"><span class="dot dot-error"></span>錯誤 / 降級</span>
+              <span class="legend-item"><span class="dot dot-skipped"></span>未執行</span>
+            </div>
+            <button type="button" class="btn btn-secondary hidden" id="clear-trace-btn" title="快捷鍵 Esc">
+              清除 Trace 選取
+            </button>
+          </div>
+        </div>
+
+        <div class="active-trace-strip hidden" id="active-trace-strip">
+          <span class="strip-label">目前高亮 Trace</span>
+          <code id="strip-trace-id"></code>
+          <span class="outcome-badge" id="strip-outcome"></span>
+          <span class="strip-meta" id="strip-meta"></span>
+        </div>
+
+        <div class="workflow-grid">
+          <div class="diagram-viewport" id="diagram-viewport">
+            <svg class="flow-edges" id="flow-edges" aria-hidden="true"></svg>
+            <div class="stages-track" id="stages-track"></div>
+          </div>
+
+          <aside class="node-inspector" id="node-inspector" aria-label="節點詳細說明">
+            <div class="inspector-header">
+              <span class="inspector-stage-tag" id="inspector-stage"></span>
+              <span class="node-status-pill hidden" id="inspector-status"></span>
+            </div>
+            <h3 id="inspector-title">點擊任一流程節點</h3>
+            <p class="inspector-summary" id="inspector-summary">點選左側流程圖節點即可查看對應原始碼、排程、資料表、外部 API 與早停／錯誤分支。</p>
+
+            <div class="inspector-trace-box hidden" id="inspector-trace-box">
+              <h4>此 Trace 在本節點的實際執行</h4>
+              <div id="inspector-trace-content"></div>
+            </div>
+
+            <dl class="inspector-meta" id="inspector-meta"></dl>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Bottom half: Trace Explorer + Harbor Receipt Viewer -->
+      <section class="panel trace-section" aria-label="Trace 觀測列表與收據">
+        <div class="panel-header trace-header">
+          <div class="panel-title-group">
+            <h2>Trace 紀錄與 Harbor Receipt</h2>
+            <p class="panel-subtitle" id="trace-stats-line">手動重新整理載入最新紀錄（不自動輪詢，避免額外 DynamoDB 讀取）</p>
+          </div>
+          <div class="trace-actions">
+            <button type="button" class="btn btn-primary" id="refresh-btn">重新整理</button>
+          </div>
+        </div>
+
+        <form class="filter-bar" id="filter-form" autocomplete="off">
+          <label class="filter-field">
+            <span>任務類型</span>
+            <select id="filter-task" name="task">
+              <option value="all">全部任務</option>
+              <option value="market_summary">每日新聞摘要</option>
+              <option value="agent">Agent 問答</option>
+              <option value="earnings_reminder">財報提醒</option>
+            </select>
+          </label>
+
+          <label class="filter-field">
+            <span>Outcome</span>
+            <select id="filter-outcome" name="outcome">
+              <option value="">全部 Outcome</option>
+            </select>
+          </label>
+
+          <label class="filter-field">
+            <span>Chat ID</span>
+            <input type="text" id="filter-chat-id" name="chat_id" placeholder="例如 123456 或 __market_summary__" />
+          </label>
+
+          <label class="filter-field">
+            <span>起始日期 (UTC+8)</span>
+            <input type="date" id="filter-since" name="since" />
+          </label>
+
+          <label class="filter-field filter-field-sm">
+            <span>筆數上限</span>
+            <select id="filter-limit" name="limit">
+              <option value="10">10</option>
+              <option value="30" selected>30</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+
+          <div class="filter-buttons">
+            <button type="submit" class="btn btn-primary">套用篩選</button>
+            <button type="button" class="btn btn-ghost" id="reset-filters-btn">重設</button>
+          </div>
+        </form>
+
+        <div class="trace-workspace">
+          <div class="trace-list-pane">
+            <div class="table-wrap">
+              <table class="trace-table" id="trace-table">
+                <thead>
+                  <tr>
+                    <th>時間 (UTC+8)</th>
+                    <th>任務</th>
+                    <th>Outcome</th>
+                    <th>Chat ID</th>
+                    <th class="num">耗時 (total/LLM)</th>
+                    <th class="num">Tokens</th>
+                    <th class="num">工具</th>
+                    <th>訊息 / 摘要</th>
+                  </tr>
+                </thead>
+                <tbody id="trace-tbody">
+                  <tr>
+                    <td colspan="8" class="empty-cell">載入中...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-footer hidden" id="table-footer"></div>
+          </div>
+
+          <div class="receipt-pane" id="receipt-pane" aria-label="Harbor Receipt 詳情">
+            <div class="receipt-empty" id="receipt-empty">
+              <p class="receipt-empty-title">尚未選取 Trace</p>
+              <p class="receipt-empty-desc">點選左側列表任一筆 Trace，即可於上方流程圖高亮走過的節點並檢視完整 Harbor Receipt 時間線。</p>
+            </div>
+            <div class="receipt-body hidden" id="receipt-body"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/workflows/assets/workflows.js"></script>
+  <script src="/workflows/assets/app.js"></script>
+</body>
+</html>

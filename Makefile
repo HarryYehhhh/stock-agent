@@ -1,8 +1,9 @@
-.PHONY: install test lint dev chat check-bot notify-earnings sync-earnings daily-summary sync-dynamodb sync-from-dynamodb build deploy smoke-test-processor ecr-lifecycle set-webhook set-webhook-local delete-webhook logs-webhook logs-processor logs-scheduler ssm-put ddb-tables ddb-scan ddb-count
+.PHONY: install test lint dev dashboard dashboard-prod chat check-bot notify-earnings sync-earnings daily-summary sync-dynamodb sync-from-dynamodb build deploy smoke-test-processor ecr-lifecycle set-webhook set-webhook-local delete-webhook logs-webhook logs-processor logs-scheduler ssm-put ddb-tables ddb-scan ddb-count
 
 REGION ?= ap-northeast-1
 STACK ?= earnings-agent
 DDB_PREFIX ?= earnings-agent
+PORT ?= 8080
 
 # jq filter: 把 DynamoDB typed JSON（{"S":"x"}）攤平成一般值
 DDB_UNWRAP := def u: if type=="object" then (if has("S") then .S elif has("N") then (.N|tonumber) elif has("BOOL") then .BOOL elif has("NULL") then null elif has("M") then (.M|map_values(u)) elif has("L") then (.L|map(u)) elif has("SS") then .SS elif has("NS") then (.NS|map(tonumber)) else map_values(u) end) else . end; (.Items // []) | map(map_values(u))
@@ -18,6 +19,15 @@ dev:
 	mkdir -p logs
 	@echo "=== dev start $$(date '+%Y-%m-%d %H:%M:%S') ===" >> logs/dev.log
 	PYTHONUNBUFFERED=1 uv run uvicorn agent.local_server:app --reload --port 8080 --env-file .env 2>&1 | tee -a logs/dev.log
+
+dashboard:
+	@echo "==> Starting Workflow & Trace Dashboard (Local SQLite) at http://127.0.0.1:$(PORT)/workflows"
+	PYTHONUNBUFFERED=1 uv run uvicorn agent.local_server:app --host 127.0.0.1 --port $(PORT)
+
+dashboard-prod:
+	@echo "==> Starting Workflow & Trace Dashboard (AWS DynamoDB READ-ONLY, region=$(REGION)) at http://127.0.0.1:$(PORT)/workflows"
+	@echo "==> Read-only guardrail enabled: all write/trigger endpoints return 403."
+	PYTHONUNBUFFERED=1 STORAGE_BACKEND=dynamodb DASHBOARD_READ_ONLY=1 AWS_REGION=$(REGION) uv run uvicorn agent.local_server:app --host 127.0.0.1 --port $(PORT)
 
 chat:
 	cp -n .env.example .env || true

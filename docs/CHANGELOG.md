@@ -15,6 +15,16 @@ Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
 <!-- 新條目從這裡開始 -->
 
+## 2026-12-25 — workflow-trace-dashboard — evaluator — ✅ Pass
+- 連結：docs/specs/workflow-trace-dashboard.md / docs/contracts/workflow-trace-dashboard.md / docs/decisions/0015-local-readonly-workflow-trace-dashboard.md / docs/qa-reports/workflow-trace-dashboard.md
+- 驗證：Unit 648/648 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 676/676 passed）；E2E/Smoke + Browser QA pass（臨時 SQLite 實測 `sync_earnings()` 與 `_notify_local()` 落地 `__earnings_reminder__` Trace 含 token 遮罩與最大 1,923 bytes、`TestClient` 驗證 `/workflows` 與 `/api/{meta,traces}`、Asia/Taipei `since` 邊界、Path Traversal `404`/`403` 防護、`DASHBOARD_READ_ONLY=1` `403` 護欄、XSS payload 安全回傳與 `python -m agent.trace list/show`，另以 Node.js 與實機瀏覽器截圖驗證三大 Workflow 流程圖、路徑高亮、Harbor Receipt 呈現與零 JS 錯誤）；External Smoke not requested（blocking: false）
+- 備註：完成兩大交付：(1) `scheduler_handler.py` 補齊財報提醒全生命週期 Trace（`chat_id="__earnings_reminder__"`），完整覆蓋 `sync_earnings()` 4 出口與 `_notify_local()` 5 出口，保留既有 `run_agent(prompt, [])` 簽名與回傳契約；(2) 新增本機零建置唯讀 Workflow 視覺化與 Trace 觀測台（`src/agent/dashboard/{service.py,router.py,static/*}` 掛載於 `local_server.py`），提供三大任務流程藍圖、點選 Trace 即時雙向高亮與 Harbor Receipt 檢視，並新增 `DASHBOARD_READ_ONLY=1` 中介層（含 parent traversal 防禦深度）及 `Makefile` 的 `dashboard` / `dashboard-prod` 目標與 `docs/runbook.md` 說明。Round 2 併同完成前端格式化／排版修補與 S1/S2/S3 強化。`infra/template.yaml`、`Dockerfile`、`pyproject.toml`、`backend.py` 皆零變動。循環次數 2；🔴 0、🟡 0、🟢 1。可合併。
+
+## 2026-12-25 — workflow-trace-dashboard — planner — 📋 Spec & Contract 完成
+- 連結：docs/specs/workflow-trace-dashboard.md / docs/contracts/workflow-trace-dashboard.md / docs/decisions/0015-local-readonly-workflow-trace-dashboard.md
+- 驗證：Unit not required；Integration not required；E2E not required；External Smoke not requested（blocking: false）
+- 備註：完成財報提醒全生命週期 Trace（`chat_id="__earnings_reminder__"`）與整合於 `local_server.py` 之零建置唯讀 Workflow/Trace 觀測台規劃；核對 `infra/template.yaml` 確認 `SchedulerFunction` 已具備 `TracesTable` 權限，IaC、Dockerfile 與 DB Schema 皆零變動。
+
 ## 2026-12-24 — daily-summary-full-trace — evaluator — ✅ Pass
 - 連結：docs/qa-reports/daily-summary-full-trace.md
 - 驗證：Unit 617/617 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 645/645 passed）；CLI Smoke pass（實測 `non_trading_day`、`sync_completed`、`completed`、`push_partial_error`、`groq_error` 全流程寫入 SQLite 並經 `list --chat-id __market_summary__` 與 `show` 檢視，驗證 0 敏感 token 外洩、最大單筆 3,400 bytes、舊 DB 自動遷移與查無 ID exit code 1）；External Smoke not requested（blocking: false）
