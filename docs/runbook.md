@@ -46,6 +46,19 @@ make ddb-count TABLE=subscribers   # 只算筆數
 
 可覆寫 `REGION` / `DDB_PREFIX`；`ddb-scan` 單次 scan 上限 1MB，大表僅回第一頁。輸出可再接 jq 篩選，例：`make ddb-scan TABLE=subscribers | jq '[.[] | select(.active)]'`。
 
+## Workflow 視覺化與 Trace 觀測台（本機唯讀）
+
+以單頁介面同時檢視三大核心任務藍圖（每日新聞摘要、Agent 問答、財報提醒）與 `traces` 執行收據，點擊任一筆 Trace 即自動於流程圖高亮實際走過的節點：
+
+```bash
+make dashboard          # 連線本機 SQLite（無需 .env 金鑰）→ http://127.0.0.1:8080/workflows
+make dashboard-prod     # 唯讀直連 AWS DynamoDB（強制 DASHBOARD_READ_ONLY=1，所有非觀測端點回 403）
+make dashboard PORT=8090
+```
+
+- 僅綁定 `127.0.0.1`，不自動輪詢（須手動按「重新整理」以控管 DynamoDB 讀取量）。
+- 亦可用終端機查看：`PYTHONPATH=src uv run python -m agent.trace list --chat-id __earnings_reminder__`。
+
 ## ECR lifecycle policy
 
 三個 ECR repo（`processorfunction*repo` / `schedulerfunction*repo` / `webhookfunction*repo`）是 `sam deploy --resolve-image-repos` 建立的 companion stack repo，不在 `infra/template.yaml` 內——SAM 是「先推 image 再建主 stack」，若在同一個 template 定義這些 repo 會造成循環依賴，因此無法搬進 IaC 管理。

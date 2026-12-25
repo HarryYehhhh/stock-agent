@@ -31,11 +31,24 @@ targets instead of a single invocation:
 
 from __future__ import annotations
 
+import json
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from aws_lambda_powertools import Logger
 
-from agent.agent import NON_CACHEABLE_FALLBACK_MESSAGES, run_agent
+from agent.agent import (
+    MODEL,
+    NON_CACHEABLE_FALLBACK_MESSAGES,
+    TRACE_MAX_REPLY_CHARS,
+    TRACE_MAX_SUMMARY_PREVIEW_CHARS,
+    TRACE_TTL_SECONDS,
+    _sanitize_error,
+    _truncate_error,
+    _truncate_text,
+    run_agent,
+)
 from agent.db.backend import get_backend
 from agent.market_summary import push_daily_summary, refresh_news
 from agent.prompts import COMPANY_PROMPT_TEMPLATE
@@ -48,32 +61,240 @@ logger = Logger()
 
 SYNC_DAYS = 30
 MAX_DATA_AGE_HOURS = 24
+EARNINGS_REMINDER_TRACE_CHAT_ID = "__earnings_reminder__"
+
+
+def _save_earnings_trace(
+    *,
+    trace_id: str,
+    trace_ts: str,
+    trace_start: float,
+    user_message: str,
+    outcome: str,
+    reply: str,
+    tools: list[dict],
+) -> None:
+    """Persist a pure-observability trace under chat_id='__earnings_reminder__'.
+
+    Failures are logged and swallowed so tracing never alters pipeline output
+    or error propagation semantics.
+    """
+    total_ms = int((time.perf_counter() - trace_start) * 1000)
+    sanitized_reply = _sanitize_error(reply)
+    trace = {
+        "chat_id": EARNINGS_REMINDER_TRACE_CHAT_ID,
+        "ts": trace_ts,
+        "trace_id": trace_id,
+        "user_message": user_message,
+        "fast_path": False,
+        "playbook_hits": [],
+        "history_msg_count": 0,
+        "history_char_count": 0,
+        "tools": tools,
+        "iterations": 0,
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
+        "usage_by_iteration": [],
+        "total_ms": total_ms,
+        "outcome": outcome,
+        "reply": _truncate_text(sanitized_reply, TRACE_MAX_REPLY_CHARS),
+        "reply_char_count": len(sanitized_reply),
+        "model": MODEL,
+        "ttl": int(time.time()) + TRACE_TTL_SECONDS,
+        "bucket": "trace",
+    }
+    try:
+        get_backend().save_trace(trace)
+    except Exception:
+        logger.warning(
+            "save_trace failed for %s trace_id=%s", user_message, trace_id, exc_info=True
+        )
 
 
 def sync_earnings() -> list[str]:
     """Cron entry: refresh upcoming earnings for all active subscribers'
     watchlist symbols into the sqlite cache. Returns symbols that failed."""
+    trace_start = time.perf_counter()
+    trace_id = uuid.uuid4().hex[:12]
+    trace_ts = datetime.now(timezone.utc).isoformat()
+    user_message = f"sync_earnings(days={SYNC_DAYS})"
+
     today = taipei_today()
+    today_iso = today.isoformat()
     date_to = (today + timedelta(days=SYNC_DAYS)).isoformat()
-    failed = []
+    failed: list[str] = []
     backend = get_backend()
-    symbols = backend.get_active_watchlist_symbols()
+
+    load_started = time.perf_counter()
+    try:
+        symbols = backend.get_active_watchlist_symbols()
+    except Exception as e:
+        load_ms = int((time.perf_counter() - load_started) * 1000)
+        err_text = _truncate_error(str(e))
+        load_tool = {
+            "iteration": 1,
+            "name": "load_watchlist_symbols",
+            "args": json.dumps({"days": SYNC_DAYS, "date_from": today_iso, "date_to": date_to}),
+            "duration_ms": load_ms,
+            "result_type": "list",
+            "result_size": 0,
+            "ok": False,
+            "error": err_text,
+        }
+        _save_earnings_trace(
+            trace_id=trace_id,
+            trace_ts=trace_ts,
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="sync_error",
+            reply=f"讀取活躍追蹤標的失敗：{err_text}",
+            tools=[load_tool],
+        )
+        raise
+
+    load_ms = int((time.perf_counter() - load_started) * 1000)
+    symbol_names = [item["symbol"] for item in symbols]
+    if symbol_names:
+        sample = ", ".join(symbol_names[:10])
+        suffix = "..." if len(symbol_names) > 10 else ""
+        load_preview = f"symbols={len(symbol_names)} ({sample}{suffix})"
+    else:
+        load_preview = "symbols=0"
+    load_tool = {
+        "iteration": 1,
+        "name": "load_watchlist_symbols",
+        "args": json.dumps({"days": SYNC_DAYS, "date_from": today_iso, "date_to": date_to}),
+        "duration_ms": load_ms,
+        "result_type": "list",
+        "result_size": len(symbols),
+        "ok": True,
+        "summary_preview": _truncate_text(
+            _sanitize_error(load_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+
+    if not symbols:
+        logger.info("sync_earnings: synced 0/0 symbols (failed=[])")
+        _save_earnings_trace(
+            trace_id=trace_id,
+            trace_ts=trace_ts,
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="sync_empty",
+            reply="無活躍訂閱者追蹤標的，跳過財報同步。",
+            tools=[load_tool],
+        )
+        return []
+
+    fetch_duration_s = 0.0
+    total_rows = 0
+    first_fetch_err: str | None = None
+    cleanup_duration_s = 0.0
+    cleanup_ok = 0
+    cleanup_failed: list[str] = []
+    first_cleanup_err: str | None = None
+
     for item in symbols:
         symbol = item["symbol"]
+        t0 = time.perf_counter()
         try:
-            rows = get_earnings_calendar(today.isoformat(), date_to, symbol=symbol)
-        except Exception:
+            rows = get_earnings_calendar(today_iso, date_to, symbol=symbol)
+        except Exception as e:
+            fetch_duration_s += time.perf_counter() - t0
             logger.exception("earnings sync failed for %s", symbol)
             failed.append(symbol)
+            if first_fetch_err is None:
+                first_fetch_err = f"{symbol}: {e}"
             continue
+        fetch_duration_s += time.perf_counter() - t0
+        total_rows += len(rows)
+
+        t1 = time.perf_counter()
         try:
             keep_dates = [row["date"] for row in rows if row.get("date")]
-            backend.delete_earnings_calendar_except(symbol, keep_dates, today.isoformat())
-        except Exception:
+            backend.delete_earnings_calendar_except(symbol, keep_dates, today_iso)
+        except Exception as e:
+            cleanup_duration_s += time.perf_counter() - t1
             logger.exception("earnings calendar cleanup failed for %s", symbol)
+            cleanup_failed.append(symbol)
+            if first_cleanup_err is None:
+                first_cleanup_err = f"{symbol}: {e}"
+        else:
+            cleanup_duration_s += time.perf_counter() - t1
+            cleanup_ok += 1
+
+    synced = len(symbols) - len(failed)
+    fetch_preview = f"ok={synced}/{len(symbols)}, rows={total_rows}"
+    if failed:
+        fetch_preview += f", failed=[{', '.join(failed)}]"
+    fetch_tool: dict = {
+        "iteration": 1,
+        "name": "fetch_earnings_calendar",
+        "args": json.dumps(
+            {"symbols": len(symbols), "date_from": today_iso, "date_to": date_to}
+        ),
+        "duration_ms": int(fetch_duration_s * 1000),
+        "result_type": "list",
+        "result_size": total_rows,
+        "ok": len(failed) == 0,
+        "summary_preview": _truncate_text(
+            _sanitize_error(fetch_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+    if failed:
+        err_detail = (
+            f"failed={','.join(failed)}; {first_fetch_err}"
+            if first_fetch_err
+            else f"failed={','.join(failed)}"
+        )
+        fetch_tool["error"] = _truncate_error(err_detail)
+
+    cleanup_preview = f"cleaned={cleanup_ok}/{synced}"
+    if cleanup_failed:
+        cleanup_preview += f", failed=[{', '.join(cleanup_failed)}]"
+    cleanup_tool: dict = {
+        "iteration": 1,
+        "name": "cleanup_stale_earnings",
+        "args": json.dumps({"attempted": synced, "date_from": today_iso}),
+        "duration_ms": int(cleanup_duration_s * 1000),
+        "result_type": "dict",
+        "result_size": cleanup_ok,
+        "ok": len(cleanup_failed) == 0,
+        "summary_preview": _truncate_text(
+            _sanitize_error(cleanup_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+    if cleanup_failed:
+        err_detail = (
+            f"failed={','.join(cleanup_failed)}; {first_cleanup_err}"
+            if first_cleanup_err
+            else f"failed={','.join(cleanup_failed)}"
+        )
+        cleanup_tool["error"] = _truncate_error(err_detail)
+
+    outcome = "sync_partial_error" if (failed or cleanup_failed) else "sync_completed"
+    failed_part = ", ".join(failed) if failed else "無"
+    cleanup_part = ", ".join(cleanup_failed) if cleanup_failed else "無"
+    reply = (
+        f"財報同步完成：成功 {synced}/{len(symbols)} 檔、共 {total_rows} 筆財報列；"
+        f"清理 {cleanup_ok}/{synced} 檔（抓取失敗：{failed_part}；清理失敗：{cleanup_part}）"
+    )
+    _save_earnings_trace(
+        trace_id=trace_id,
+        trace_ts=trace_ts,
+        trace_start=trace_start,
+        user_message=user_message,
+        outcome=outcome,
+        reply=reply,
+        tools=[load_tool, fetch_tool, cleanup_tool],
+    )
+
     logger.info(
         "sync_earnings: synced %d/%d symbols (failed=%s)",
-        len(symbols) - len(failed), len(symbols), failed,
+        synced, len(symbols), failed,
     )
     return failed
 
@@ -100,14 +321,29 @@ def _stale_banner(earnings: list[dict]) -> str:
     )
 
 
-def _fetch_company_news_context(symbol: str, max_items: int = 3) -> str:
+def _fetch_company_news_context(
+    symbol: str, max_items: int = 3, *, _stats: dict | None = None
+) -> str:
     """Fetch up to max_items recent news headlines/summaries for symbol within 7 days
     to ground company summary generation and prevent hallucination."""
+    t0 = time.perf_counter()
+    if _stats is not None:
+        _stats["news_attempted"] += 1
     try:
         items = get_stock_news(symbol, days_back=7)
-    except Exception:
+    except Exception as e:
+        if _stats is not None:
+            _stats["news_duration_s"] += time.perf_counter() - t0
+            _stats["news_failed"] += 1
+            _stats["news_failed_symbols"].append(symbol)
+            if _stats["first_news_error"] is None:
+                _stats["first_news_error"] = f"{symbol}: {e}"
         logger.warning("news fetch failed for company summary %s", symbol, exc_info=True)
         items = []
+    else:
+        if _stats is not None:
+            _stats["news_duration_s"] += time.perf_counter() - t0
+            _stats["news_items_total"] += len(items)
 
     if not items:
         return "（近期無相關新聞）"
@@ -132,15 +368,24 @@ def _fetch_company_news_context(symbol: str, max_items: int = 3) -> str:
     return "\n".join(lines) if lines else "（近期無相關新聞）"
 
 
-def _company_summary(backend, row: dict, target_date: str) -> str:
+def _company_summary(
+    backend, row: dict, target_date: str, *, _stats: dict | None = None
+) -> str:
     """Return the cached Groq summary for this company's earnings, generating
     and caching it on first use. Falls back to raw data (uncached, so the next
     run retries) if generation fails or run_agent() itself returns a
     Groq/tool-loop failure fallback message (NON_CACHEABLE_FALLBACK_MESSAGES) —
     otherwise that error text would get cached as if it were a real summary."""
     symbol = row["symbol"]
+    if _stats is not None:
+        _stats["summary_lookups"] += 1
+    t_lookup = time.perf_counter()
     cached = backend.get_company_summary(symbol, target_date)
+    if _stats is not None:
+        _stats["summary_duration_s"] += time.perf_counter() - t_lookup
     if cached:
+        if _stats is not None:
+            _stats["cache_hits"] += 1
         return cached
 
     def raw_data_fallback() -> str:
@@ -153,7 +398,8 @@ def _company_summary(backend, row: dict, target_date: str) -> str:
         )
 
     data = {k: v for k, v in row.items() if k != "chat_id"}
-    news_context = _fetch_company_news_context(symbol)
+    news_context = _fetch_company_news_context(symbol, _stats=_stats)
+    t_gen = time.perf_counter()
     try:
         summary = run_agent(
             COMPANY_PROMPT_TEMPLATE.format(
@@ -164,11 +410,23 @@ def _company_summary(backend, row: dict, target_date: str) -> str:
             ),
             [],
         )
-    except Exception:
+    except Exception as e:
+        if _stats is not None:
+            _stats["summary_duration_s"] += time.perf_counter() - t_gen
+            _stats["fallback_count"] += 1
+            _stats["fallback_symbols"].append(symbol)
+            if _stats["first_summary_error"] is None:
+                _stats["first_summary_error"] = f"{symbol}: {e}"
         logger.exception("summary generation failed for %s", symbol)
         return raw_data_fallback()
 
     if summary in NON_CACHEABLE_FALLBACK_MESSAGES:
+        if _stats is not None:
+            _stats["summary_duration_s"] += time.perf_counter() - t_gen
+            _stats["fallback_count"] += 1
+            _stats["fallback_symbols"].append(symbol)
+            if _stats["first_summary_error"] is None:
+                _stats["first_summary_error"] = f"{symbol}: non_cacheable_fallback"
         logger.warning(
             "summary generation returned a Groq/tool-loop failure fallback for %s: %r",
             symbol,
@@ -177,45 +435,354 @@ def _company_summary(backend, row: dict, target_date: str) -> str:
         return raw_data_fallback()
 
     backend.upsert_company_summary(symbol, target_date, summary)
+    if _stats is not None:
+        _stats["summary_duration_s"] += time.perf_counter() - t_gen
+        _stats["generated"] += 1
     return summary
 
 
+def _build_news_and_summary_tools(target_date: str, stats: dict) -> list[dict]:
+    """Construct fetch_company_news (if attempted) and generate_company_summaries tool entries."""
+    entries: list[dict] = []
+    if stats["news_attempted"] > 0:
+        news_ok_count = stats["news_attempted"] - stats["news_failed"]
+        news_preview = f"ok={news_ok_count}/{stats['news_attempted']}, items={stats['news_items_total']}"
+        if stats["news_failed_symbols"]:
+            news_preview += f", failed=[{', '.join(stats['news_failed_symbols'])}]"
+        news_tool: dict = {
+            "iteration": 1,
+            "name": "fetch_company_news",
+            "args": json.dumps({"symbols": stats["news_attempted"], "days_back": 7}),
+            "duration_ms": int(stats["news_duration_s"] * 1000),
+            "result_type": "list",
+            "result_size": stats["news_items_total"],
+            "ok": stats["news_failed"] == 0,
+            "summary_preview": _truncate_text(
+                _sanitize_error(news_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+            ),
+        }
+        if stats["news_failed"] > 0 and stats["first_news_error"]:
+            news_tool["error"] = _truncate_error(stats["first_news_error"])
+        entries.append(news_tool)
+
+    summary_preview = (
+        f"cache_hit={stats['cache_hits']}, generated={stats['generated']}, "
+        f"fallback={stats['fallback_count']}"
+    )
+    if stats["fallback_symbols"]:
+        summary_preview += f", fallback_symbols=[{', '.join(stats['fallback_symbols'])}]"
+    summary_tool: dict = {
+        "iteration": 1,
+        "name": "generate_company_summaries",
+        "args": json.dumps({"target_date": target_date, "lookups": stats["summary_lookups"]}),
+        "duration_ms": int(stats["summary_duration_s"] * 1000),
+        "result_type": "dict",
+        "result_size": stats["cache_hits"] + stats["generated"],
+        "ok": stats["fallback_count"] == 0,
+        "summary_preview": _truncate_text(
+            _sanitize_error(summary_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+    if stats["fallback_count"] > 0:
+        summary_tool["error"] = _truncate_error(
+            stats["first_summary_error"] or "non_cacheable_fallback"
+        )
+    entries.append(summary_tool)
+    return entries
+
+
 def _notify_local(target_date: str) -> None:
+    trace_start = time.perf_counter()
+    trace_id = uuid.uuid4().hex[:12]
+    user_message = f"notify_earnings(date={target_date})"
     backend = get_backend()
-    earnings = backend.get_watchlist_earnings_for_date(target_date)
+
+    query_started = time.perf_counter()
+    try:
+        earnings = backend.get_watchlist_earnings_for_date(target_date)
+    except Exception as e:
+        query_ms = int((time.perf_counter() - query_started) * 1000)
+        err_text = _truncate_error(str(e))
+        query_tool = {
+            "iteration": 1,
+            "name": "query_watchlist_earnings",
+            "args": json.dumps({"target_date": target_date}),
+            "duration_ms": query_ms,
+            "result_type": "list",
+            "result_size": 0,
+            "ok": False,
+            "error": err_text,
+        }
+        _save_earnings_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="notify_error",
+            reply=f"查詢當日財報失敗（{target_date}）：{err_text}",
+            tools=[query_tool],
+        )
+        raise
+
+    query_ms = int((time.perf_counter() - query_started) * 1000)
     if not earnings:
+        query_tool = {
+            "iteration": 1,
+            "name": "query_watchlist_earnings",
+            "args": json.dumps({"target_date": target_date}),
+            "duration_ms": query_ms,
+            "result_type": "list",
+            "result_size": 0,
+            "ok": True,
+            "summary_preview": "rows=0, subscribers=0, symbols=0, stale=False",
+        }
         logger.info("no watchlist earnings within 24 hours, skip push")
+        _save_earnings_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="notify_no_earnings",
+            reply=f"當日（{target_date}）無追蹤清單財報，跳過推播。",
+            tools=[query_tool],
+        )
         return
 
-    banner = _stale_banner(earnings) if _is_stale(earnings) else ""
+    stale = _is_stale(earnings)
+    banner = _stale_banner(earnings) if stale else ""
 
     by_chat: dict[str, list[dict]] = {}
+    unique_symbols: set[str] = set()
     for row in earnings:
-        by_chat.setdefault(row["chat_id"], []).append(row)
+        by_chat.setdefault(str(row["chat_id"]), []).append(row)
+        unique_symbols.add(row["symbol"])
 
-    for chat_id, rows in by_chat.items():
-        chat_id = str(chat_id)
-        symbols = [row["symbol"] for row in rows]
-        pending_symbols = backend.unnotified_symbols(chat_id, symbols, target_date)
-        if not pending_symbols:
-            continue
+    query_preview = (
+        f"rows={len(earnings)}, subscribers={len(by_chat)}, "
+        f"symbols={len(unique_symbols)}, stale={stale}"
+    )
+    query_tool = {
+        "iteration": 1,
+        "name": "query_watchlist_earnings",
+        "args": json.dumps({"target_date": target_date}),
+        "duration_ms": query_ms,
+        "result_type": "list",
+        "result_size": len(earnings),
+        "ok": True,
+        "summary_preview": _truncate_text(
+            _sanitize_error(query_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
 
-        blocks = [
-            _company_summary(backend, row, target_date)
-            for row in rows
-            if row["symbol"] in pending_symbols
-        ]
+    check_started = time.perf_counter()
+    pending_plan: list[tuple[str, list[dict], list[str]]] = []
+    already_notified_subscribers = 0
+    pending_unique_symbols: set[str] = set()
+    try:
+        for chat_id, rows in by_chat.items():
+            symbols = [row["symbol"] for row in rows]
+            pending_symbols = backend.unnotified_symbols(chat_id, symbols, target_date)
+            if not pending_symbols:
+                already_notified_subscribers += 1
+                continue
+            pending_plan.append((chat_id, rows, pending_symbols))
+            pending_unique_symbols.update(pending_symbols)
+    except Exception as e:
+        check_ms = int((time.perf_counter() - check_started) * 1000)
+        err_text = _truncate_error(str(e))
+        check_tool = {
+            "iteration": 1,
+            "name": "check_unnotified",
+            "args": json.dumps({"target_date": target_date, "subscribers": len(by_chat)}),
+            "duration_ms": check_ms,
+            "result_type": "dict",
+            "result_size": len(pending_plan),
+            "ok": False,
+            "error": err_text,
+        }
+        _save_earnings_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="notify_error",
+            reply=f"檢查已通知狀態失敗（{target_date}）：{err_text}",
+            tools=[query_tool, check_tool],
+        )
+        raise
+
+    check_ms = int((time.perf_counter() - check_started) * 1000)
+    pending_subscribers = len(pending_plan)
+    check_preview = (
+        f"pending_subscribers={pending_subscribers}/{len(by_chat)}, "
+        f"already_notified={already_notified_subscribers}, "
+        f"pending_symbols={len(pending_unique_symbols)}"
+    )
+    check_tool = {
+        "iteration": 1,
+        "name": "check_unnotified",
+        "args": json.dumps({"target_date": target_date, "subscribers": len(by_chat)}),
+        "duration_ms": check_ms,
+        "result_type": "dict",
+        "result_size": pending_subscribers,
+        "ok": True,
+        "summary_preview": _truncate_text(
+            _sanitize_error(check_preview), TRACE_MAX_SUMMARY_PREVIEW_CHARS
+        ),
+    }
+
+    if pending_subscribers == 0:
+        _save_earnings_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="notify_already_notified",
+            reply=f"當日（{target_date}）所有 {len(by_chat)} 位訂閱者皆已通知，跳過推播。",
+            tools=[query_tool, check_tool],
+        )
+        return
+
+    stats: dict = {
+        "news_attempted": 0,
+        "news_failed": 0,
+        "news_failed_symbols": [],
+        "news_items_total": 0,
+        "news_duration_s": 0.0,
+        "first_news_error": None,
+        "summary_lookups": 0,
+        "cache_hits": 0,
+        "generated": 0,
+        "fallback_count": 0,
+        "fallback_symbols": [],
+        "summary_duration_s": 0.0,
+        "first_summary_error": None,
+    }
+    push_duration_s = 0.0
+    push_sent = 0
+    push_failed = 0
+    first_push_error: str | None = None
+
+    for chat_id, rows, pending_symbols in pending_plan:
+        try:
+            blocks = [
+                _company_summary(backend, row, target_date, _stats=stats)
+                for row in rows
+                if row["symbol"] in pending_symbols
+            ]
+        except Exception as e:
+            err_text = _truncate_error(str(e))
+            tools_so_far = [query_tool, check_tool, *_build_news_and_summary_tools(target_date, stats)]
+            tools_so_far[-1]["ok"] = False
+            tools_so_far[-1]["error"] = err_text
+            _save_earnings_trace(
+                trace_id=trace_id,
+                trace_ts=datetime.now(timezone.utc).isoformat(),
+                trace_start=trace_start,
+                user_message=user_message,
+                outcome="notify_error",
+                reply=f"讀取或寫入個股摘要失敗（{target_date}）：{err_text}",
+                tools=tools_so_far,
+            )
+            raise
+
         body = (
             f"{banner}📊 *即將發布財報提醒（{target_date}）*\n\n"
             + "\n\n".join(blocks)
         )
 
+        t_push = time.perf_counter()
         try:
             send_message(chat_id, body)
-        except Exception:
+        except Exception as e:
+            push_duration_s += time.perf_counter() - t_push
             logger.exception("failed to push to %s", chat_id)
+            push_failed += 1
+            if first_push_error is None:
+                first_push_error = f"{chat_id}: {e}"
             continue
-        backend.mark_notified(chat_id, pending_symbols, target_date)
+
+        try:
+            backend.mark_notified(chat_id, pending_symbols, target_date)
+        except Exception as e:
+            push_duration_s += time.perf_counter() - t_push
+            err_text = _truncate_error(str(e))
+            push_tool = {
+                "iteration": 1,
+                "name": "push_earnings_notifications",
+                "args": json.dumps(
+                    {"target_date": target_date, "subscribers": pending_subscribers}
+                ),
+                "duration_ms": int(push_duration_s * 1000),
+                "result_type": "dict",
+                "result_size": push_sent,
+                "ok": False,
+                "summary_preview": _truncate_text(
+                    _sanitize_error(f"sent={push_sent}/{pending_subscribers}, failed={push_failed}"),
+                    TRACE_MAX_SUMMARY_PREVIEW_CHARS,
+                ),
+                "error": err_text,
+            }
+            _save_earnings_trace(
+                trace_id=trace_id,
+                trace_ts=datetime.now(timezone.utc).isoformat(),
+                trace_start=trace_start,
+                user_message=user_message,
+                outcome="notify_error",
+                reply=f"標記已通知失敗（{target_date}）：{err_text}",
+                tools=[
+                    query_tool,
+                    check_tool,
+                    *_build_news_and_summary_tools(target_date, stats),
+                    push_tool,
+                ],
+            )
+            raise
+        push_duration_s += time.perf_counter() - t_push
+        push_sent += 1
+
+    push_tool: dict = {
+        "iteration": 1,
+        "name": "push_earnings_notifications",
+        "args": json.dumps({"target_date": target_date, "subscribers": pending_subscribers}),
+        "duration_ms": int(push_duration_s * 1000),
+        "result_type": "dict",
+        "result_size": push_sent,
+        "ok": push_failed == 0,
+        "summary_preview": _truncate_text(
+            _sanitize_error(f"sent={push_sent}/{pending_subscribers}, failed={push_failed}"),
+            TRACE_MAX_SUMMARY_PREVIEW_CHARS,
+        ),
+    }
+    if push_failed > 0 and first_push_error:
+        push_tool["error"] = _truncate_error(first_push_error)
+
+    outcome = (
+        "notify_partial_error"
+        if (push_failed > 0 or stats["fallback_count"] > 0)
+        else "notify_completed"
+    )
+    stale_part = "（資料過期警語）" if stale else ""
+    reply = (
+        f"財報提醒推播結果（{target_date}{stale_part}）："
+        f"成功 {push_sent}/{pending_subscribers}、已通知跳過 {already_notified_subscribers}、"
+        f"推播失敗 {push_failed}；摘要快取命中 {stats['cache_hits']}、"
+        f"新生成 {stats['generated']}、降級 {stats['fallback_count']}"
+    )
+    _save_earnings_trace(
+        trace_id=trace_id,
+        trace_ts=datetime.now(timezone.utc).isoformat(),
+        trace_start=trace_start,
+        user_message=user_message,
+        outcome=outcome,
+        reply=reply,
+        tools=[
+            query_tool,
+            check_tool,
+            *_build_news_and_summary_tools(target_date, stats),
+            push_tool,
+        ],
+    )
 
 
 def _run() -> None:

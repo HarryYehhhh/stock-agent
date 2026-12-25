@@ -13,11 +13,15 @@ import logging
 from datetime import date, timedelta
 from json import JSONDecodeError
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from agent import webhook_handler as webhook_handler_module
+from agent.dashboard.router import router as dashboard_router
+from agent.dashboard.service import is_read_only_enforced
 from agent.db.backend import get_backend
 from agent.market_summary import generate_market_summary, list_stored_news, refresh_news
 from agent.processor_handler import _process_update
@@ -26,6 +30,47 @@ from agent.webhook_handler import handler as webhook_handler
 
 logging.basicConfig(level=logging.INFO)
 app = FastAPI()
+
+_READ_ONLY_EXACT_PATHS = frozenset({
+    "/",
+    "/workflows",
+    "/api/meta",
+    "/api/traces",
+    "/health",
+})
+
+
+def _has_parent_traversal(path: str) -> bool:
+    decoded = unquote(path)
+    segments = [seg for seg in decoded.replace("\\", "/").split("/") if seg]
+    return ".." in segments
+
+
+def _is_read_only_allowed(method: str, path: str) -> bool:
+    if method.upper() not in {"GET", "HEAD"}:
+        return False
+    if _has_parent_traversal(path):
+        return False
+    if path in _READ_ONLY_EXACT_PATHS:
+        return True
+    if path.startswith("/workflows/assets/") or path.startswith("/api/traces/"):
+        return True
+    return False
+
+
+@app.middleware("http")
+async def enforce_dashboard_read_only(request: Request, call_next):
+    if is_read_only_enforced() and not _is_read_only_allowed(
+        request.method, request.url.path
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Server is running in read-only dashboard mode"},
+        )
+    return await call_next(request)
+
+
+app.include_router(dashboard_router)
 
 # aws_lambda_powertools' @logger.inject_lambda_context reads these attributes off
 # `context` on every call, so local dev needs a stand-in for the real Lambda context.
