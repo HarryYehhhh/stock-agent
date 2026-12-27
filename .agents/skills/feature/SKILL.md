@@ -41,7 +41,7 @@ description: >-
      - **Findings**（🔴 Critical / 🟡 Warnings / 🟢 Suggestions / ✅ What looks good）
      - **結論**（是否可合併、後續建議）
 3. **更新 CHANGELOG**：
-   - 在 [docs/CHANGELOG.md](file:///Users/yehhungwei/stock-agent/docs/CHANGELOG.md) 最上方追加條目：
+   - 在 `docs/changelog.d/<YYYY-MM-DD>-<feature-name>.md` 建立獨立碎片檔（合併進 `main` 後由 GitHub Actions 自動彙整至 `docs/CHANGELOG.md`）：
    ```markdown
    ## YYYY-MM-DD — <feature-name> — evaluator — ✅ Pass (或 ⚠️ Pass with issues / 🔴 Fail)
    - 連結：docs/qa-reports/<feature-name>.md

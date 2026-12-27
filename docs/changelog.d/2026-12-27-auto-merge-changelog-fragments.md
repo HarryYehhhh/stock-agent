@@ -1,0 +1,4 @@
+## 2026-12-27 — auto-merge-changelog-fragments — evaluator — ✅ Pass
+- 連結：docs/qa-reports/auto-merge-changelog-fragments.md
+- 驗證：Unit 696/696 passed（含新增 `tests/test_merge_changelog_fragments.py` 16/16，regression 全綠）；Integration not required；E2E/Smoke pass（系統 `python3` 3.9.6 對真實 `docs/CHANGELOG.md` 複本實跑驗證乾淨插入獨立 marker 下方並刪除碎片；`node --check` 與 6 情境 JS 行為模擬全過）；External Smoke not requested（blocking: false）
+- 備註：移除 `.github/workflows/auto-merge.yml` 無效 `check_suite` trigger 並拆分為 `wait-checks`（per-PR concurrency）與 `merge`（全域 `auto-merge-main` 佇列 + 409/405/`mergeable=null` 退避重試 + `dirty` 衝突留言 + `merged == 'true'` guard）；新增 `scripts/merge_changelog_fragments.py`（純 stdlib + `MARKER_LINE_RE` 獨立行匹配）、`.github/workflows/assemble-changelog.yml` 與 `docs/changelog.d/` 碎片機制以消除並行 PR 在 `docs/CHANGELOG.md` 的文字衝突，並同步更新 `AGENTS.md` / `CLAUDE.md` / `.agents/skills/` 指引。循環次數 2（Round 1 檢出 `find(MARKER)` 誤中標頭行內說明文字並修復重驗通過）；🔴 0、🟡 0、🟢 1。可合併。

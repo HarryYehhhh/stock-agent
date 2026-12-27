@@ -3,8 +3,6 @@ name: Auto Merge
 on:
   pull_request:
     types: [labeled, synchronize]
-  check_suite:
-    types: [completed]
 
 permissions:
   contents: write
@@ -13,34 +11,152 @@ permissions:
   actions: write
 
 jobs:
-  auto-merge:
+  wait-checks:
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'pull_request' &&
-      contains(github.event.pull_request.labels.*.name, 'auto-merge')
+    if: contains(github.event.pull_request.labels.*.name, 'auto-merge')
+    concurrency:
+      group: auto-merge-wait-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: Wait for checks to pass
         uses: lewagon/wait-on-check-action@v1.3.4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-          running-workflow-name: auto-merge
+          running-workflow-name: wait-checks
           allowed-conclusions: success,skipped
 
+  merge:
+    needs: wait-checks
+    runs-on: ubuntu-latest
+    concurrency:
+      group: auto-merge-main
+      cancel-in-progress: false
+    steps:
       - name: Squash merge
+        id: squash_merge
         uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.pulls.merge({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number,
-              merge_method: 'squash'
-            });
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const maxAttempts = 4;
+            const backoffSeconds = [5, 10, 15];
+
+            core.setOutput('merged', 'false');
+
+            const commentConflictAndFail = async (reason) => {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull_number,
+                body: `⚠️ 自動合併失敗：此 PR 與 \`main\` 存在合併衝突（${reason}），請先 rebase \`main\` 並解決衝突後再重新推送。`
+              });
+              core.setFailed(`PR #${pull_number} has merge conflicts (${reason}).`);
+            };
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number
+              });
+
+              if (pr.merged) {
+                core.info(`PR #${pull_number} is already merged; skipping.`);
+                return;
+              }
+              if (pr.state !== 'open') {
+                core.info(`PR #${pull_number} is ${pr.state}; skipping.`);
+                return;
+              }
+              const hasLabel = (pr.labels || []).some((label) => label.name === 'auto-merge');
+              if (!hasLabel) {
+                core.info(`PR #${pull_number} no longer has 'auto-merge' label; skipping.`);
+                return;
+              }
+
+              if (pr.mergeable === null) {
+                if (attempt < maxAttempts) {
+                  const waitSec = backoffSeconds[attempt - 1];
+                  core.info(`Attempt ${attempt}/${maxAttempts}: mergeable is null (computing), waiting ${waitSec}s...`);
+                  await sleep(waitSec * 1000);
+                  continue;
+                }
+                core.info(`Attempt ${attempt}/${maxAttempts}: mergeable is still null, attempting merge anyway.`);
+              } else if (pr.mergeable === false && pr.mergeable_state === 'dirty') {
+                await commentConflictAndFail('mergeable_state=dirty');
+                return;
+              }
+
+              try {
+                await github.rest.pulls.merge({
+                  owner,
+                  repo,
+                  pull_number,
+                  merge_method: 'squash'
+                });
+                core.info(`PR #${pull_number} squash-merged successfully on attempt ${attempt}.`);
+                core.setOutput('merged', 'true');
+                return;
+              } catch (err) {
+                const status = err && err.status;
+                const message = (err && err.message) || String(err);
+
+                if (status === 409 || status === 405) {
+                  const { data: refreshed } = await github.rest.pulls.get({
+                    owner,
+                    repo,
+                    pull_number
+                  });
+                  if (refreshed.merged) {
+                    core.info(`PR #${pull_number} was merged concurrently; skipping.`);
+                    return;
+                  }
+                  if (refreshed.mergeable === false && refreshed.mergeable_state === 'dirty') {
+                    await commentConflictAndFail(`HTTP ${status}: ${message}`);
+                    return;
+                  }
+                  if (attempt < maxAttempts) {
+                    const waitSec = backoffSeconds[attempt - 1];
+                    core.warning(`Attempt ${attempt}/${maxAttempts} got HTTP ${status} (${message}); retrying in ${waitSec}s...`);
+                    await sleep(waitSec * 1000);
+                    continue;
+                  }
+                }
+
+                core.setFailed(`Failed to squash merge PR #${pull_number} after ${attempt} attempt(s): ${message}`);
+                return;
+              }
+            }
+
+      - name: Checkout main
+        if: steps.squash_merge.outputs.merged == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble changelog fragments
+        if: steps.squash_merge.outputs.merged == 'true'
+        run: |
+          python3 scripts/merge_changelog_fragments.py
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- docs/CHANGELOG.md docs/changelog.d/
+            git commit -m "chore(changelog): assemble changelog fragments"
+            git push origin HEAD:main
+          else
+            echo "No changelog fragments to assemble."
+          fi
 
       # GITHUB_TOKEN 的 merge push 不會觸發 push workflow（防遞迴），
       # deploy 需在 merge 後顯式 dispatch（workflow_dispatch 是防遞迴的明文例外）
       - name: Dispatch deploy
+        if: steps.squash_merge.outputs.merged == 'true'
         uses: actions/github-script@v7
         with:
           script: |
