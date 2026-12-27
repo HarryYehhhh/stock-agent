@@ -693,3 +693,78 @@ def test_news_freshness_across_finnhub_http_stub_and_sqlite(
         "Fresh AI breakthrough",
     ]
     assert all(r[1].endswith("+08:00") for r in rows)
+
+
+def test_daily_news_push_non_trading_day_and_dedup_across_http_stub_and_sqlite(
+    local_store, finnhub_stub, mock_groq_client, monkeypatch
+):
+    """End-to-end HTTP stub + SQLite integration test for daily news push:
+    1. Non-trading day (holiday) fetches news over HTTP, skips /quote entirely,
+       synthesizes news-only summary, pushes to subscriber, and marks pushed_date.
+    2. Next day with no new news skips Groq & push (`push_no_new_news`).
+    3. Next day when a new story arrives, only the new story is sent to Groq."""
+    base_url, handler = finnhub_stub
+    now_ts = int(taipei_now().timestamp())
+    state = {"extra_story": False}
+
+    def company_news_route(parsed):
+        symbol = (parse_qs(parsed.query).get("symbol") or [""])[0]
+        if symbol != "AAPL":
+            return []
+        stories = [
+            {"headline": "Apple weekend launch", "summary": "s", "url": "u", "datetime": now_ts, "source": "Reuters"},
+        ]
+        if state["extra_story"]:
+            stories.append(
+                {"headline": "Apple Sunday follow-up", "summary": "s", "url": "u", "datetime": now_ts + 60, "source": "Reuters"}
+            )
+        return stories
+
+    handler.routes = {
+        "/stock/market-holiday": {
+            "data": [{"eventName": "Holiday", "atDate": "2026-12-25", "tradingHour": ""}]
+        },
+        "/company-news": company_news_route,
+        "/news": [],
+    }
+
+    get_backend().subscribe("111")
+    fake_send = MagicMock()
+    mock_groq_client.chat.completions.create.side_effect = [
+        _groq_text_response("假日純新聞摘要 1"),
+        _groq_text_response("假日純新聞摘要 2"),
+    ]
+    monkeypatch.setattr(market_summary, "send_message", fake_send)
+    monkeypatch.setattr(market_summary, "_ny_today", lambda: date(2026, 12, 25))
+    current_day = {"d": taipei_today()}
+    monkeypatch.setattr(market_summary, "taipei_today", lambda: current_day["d"])
+
+    client = _use_finnhub_stub(monkeypatch, base_url)
+    try:
+        # Day 1 (non-trading holiday): pushes news-only summary, never hits /quote
+        market_summary.push_daily_summary(refresh=True)
+        assert fake_send.call_count == 1
+        assert "*📈 大盤收盤指標*" not in fake_send.call_args.args[1]
+        assert not any(req["path"] == "/quote" for req in handler.requests)
+
+        with sqlite3.connect(local_store) as conn:
+            pushed_dates = conn.execute("SELECT headline, pushed_date FROM news").fetchall()
+        assert pushed_dates == [("Apple weekend launch", current_day["d"].isoformat())]
+
+        # Day 2 (still same news only): skips Groq and push
+        current_day["d"] = current_day["d"] + timedelta(days=1)
+        market_summary.push_daily_summary(refresh=True)
+        assert fake_send.call_count == 1
+        assert mock_groq_client.chat.completions.create.call_count == 1
+
+        # Day 2 later: a brand-new story arrives -> pushed, only new story fed to Groq
+        state["extra_story"] = True
+        market_summary.push_daily_summary(refresh=True)
+        assert fake_send.call_count == 2
+        assert mock_groq_client.chat.completions.create.call_count == 2
+        day2_prompt = mock_groq_client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+        assert "Apple Sunday follow-up" in day2_prompt
+        assert "Apple weekend launch" not in day2_prompt
+        assert not any(req["path"] == "/quote" for req in handler.requests)
+    finally:
+        client.close()

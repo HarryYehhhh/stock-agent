@@ -475,10 +475,23 @@ def list_stored_news(days_back: int = 1) -> list[dict]:
     return get_backend().list_news_since(_date_from(days_back))
 
 
-def select_news(days_back: int = 1) -> dict:
+def select_news(
+    days_back: int = 1, *, exclude_pushed_before: str | None = None
+) -> dict:
     """Pick the news rows to feed the model: newest MAX_NEWS_PER_SYMBOL per
-    tech symbol plus newest MAX_AI_NEWS AI items."""
+    tech symbol plus newest MAX_AI_NEWS AI items.
+
+    When `exclude_pushed_before` (YYYY-MM-DD) is set, rows that were already
+    pushed on an earlier date (`pushed_date` is set and != `exclude_pushed_before`)
+    are excluded. Rows pushed on `exclude_pushed_before` itself remain eligible
+    so same-day retries for failed subscribers still see the same news set."""
     rows = list_stored_news(days_back)
+    if exclude_pushed_before is not None:
+        rows = [
+            row
+            for row in rows
+            if not row.get("pushed_date") or row["pushed_date"] == exclude_pushed_before
+        ]
     per_symbol: dict[str, int] = {}
     big7: list[dict] = []
     ai: list[dict] = []
@@ -604,14 +617,22 @@ def _format_news_block(news: dict) -> str:
     return "\n".join(lines)
 
 
-def _news_ids_hash(news_ids: list) -> str:
+def _news_ids_hash(news_ids: list, *, include_quotes: bool = True) -> str:
     """Stable hash of a news id set, tolerant of both sqlite's int ids and
-    DynamoDB's headline-string ids."""
+    DynamoDB's headline-string ids. When `include_quotes=False` (non-trading-day
+    news-only summary), prefixes the hash with `nq:` so it never collides with
+    an on-demand full summary cached for the same day and news set."""
     ids_str = sorted(str(news_id) for news_id in news_ids)
-    return hashlib.sha256(json.dumps(ids_str).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps(ids_str).encode()).hexdigest()[:16]
+    return digest if include_quotes else f"nq:{digest}"
 
 
-def generate_market_summary(days_back: int = 1) -> dict:
+def generate_market_summary(
+    days_back: int = 1,
+    *,
+    include_quotes: bool = True,
+    exclude_pushed_before: str | None = None,
+) -> dict:
     """Read stored news and return the Groq-synthesized daily summary.
 
     Call refresh_news() first to pull the latest news into the store. The
@@ -619,13 +640,17 @@ def generate_market_summary(days_back: int = 1) -> dict:
     cached by (summary_date, days_back, news_ids_hash): a repeat call with
     the same day's date, days_back and selected news set returns the cached
     summary without calling Groq again (ADR-0006 §3 revision).
+
+    When `include_quotes=False` (non-trading days: weekends / US market
+    holidays), skips index and stock quote fetches and synthesizes a pure
+    news-only summary.
     """
     trace_start = time.perf_counter()
     trace_id = uuid.uuid4().hex[:12]
     trace_ts = datetime.now(timezone.utc).isoformat()
 
     select_started = time.perf_counter()
-    news = select_news(days_back)
+    news = select_news(days_back, exclude_pushed_before=exclude_pushed_before)
     select_ms = int((time.perf_counter() - select_started) * 1000)
     selected_news = news["big7"] + news["ai"]
     date_range = _compute_date_range(selected_news)
@@ -656,14 +681,19 @@ def generate_market_summary(days_back: int = 1) -> dict:
     user_message = f"market_summary(days_back={days_back})"
 
     if not news["big7"] and not news["ai"]:
-        idx_started = time.perf_counter()
-        indexes = fetch_index_quotes()
-        idx_ms = int((time.perf_counter() - idx_started) * 1000)
-        index_tool_entry = _index_quotes_tool_entry(indexes, idx_ms)
-        index_block = _format_index_block(indexes) if indexes else ""
         summary = "本地儲存中沒有這個區間的科技股或 AI 新聞，請先執行新聞抓取。"
-        if index_block:
-            summary = f"{index_block}\n\n{summary}"
+        if include_quotes:
+            idx_started = time.perf_counter()
+            indexes = fetch_index_quotes()
+            idx_ms = int((time.perf_counter() - idx_started) * 1000)
+            index_tool_entry = _index_quotes_tool_entry(indexes, idx_ms)
+            index_block = _format_index_block(indexes) if indexes else ""
+            if index_block:
+                summary = f"{index_block}\n\n{summary}"
+            no_news_tools = [select_tool_entry, index_tool_entry]
+        else:
+            indexes = []
+            no_news_tools = [select_tool_entry]
         _save_pipeline_trace(
             trace_id=trace_id,
             trace_ts=trace_ts,
@@ -671,13 +701,13 @@ def generate_market_summary(days_back: int = 1) -> dict:
             user_message=user_message,
             outcome="no_news",
             reply=summary,
-            tools=[select_tool_entry, index_tool_entry],
+            tools=no_news_tools,
         )
         return {"summary": summary, "news": news, "indexes": indexes, "date_range": date_range}
 
     summary_date = taipei_today().isoformat()
     news_ids = [it["id"] for it in selected_news]
-    news_ids_hash = _news_ids_hash(news_ids)
+    news_ids_hash = _news_ids_hash(news_ids, include_quotes=include_quotes)
     backend = get_backend()
     cached = backend.get_cached_market_summary(summary_date, days_back, news_ids_hash)
     if cached is not None:
@@ -702,25 +732,30 @@ def generate_market_summary(days_back: int = 1) -> dict:
             "date_range": date_range,
         }
 
-    idx_started = time.perf_counter()
-    indexes = fetch_index_quotes()
-    idx_ms = int((time.perf_counter() - idx_started) * 1000)
-    index_tool_entry = _index_quotes_tool_entry(indexes, idx_ms)
-    index_block = _format_index_block(indexes) if indexes else ""
-    index_lines = "\n".join(
-        f"- {q['name']} ({q['symbol']}): 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
-        for q in indexes
-    ) or "（大盤數據暫時無法取得）"
+    if include_quotes:
+        idx_started = time.perf_counter()
+        indexes = fetch_index_quotes()
+        idx_ms = int((time.perf_counter() - idx_started) * 1000)
+        index_tool_entry = _index_quotes_tool_entry(indexes, idx_ms)
+        index_block = _format_index_block(indexes) if indexes else ""
+        index_lines = "\n".join(
+            f"- {q['name']} ({q['symbol']}): 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
+            for q in indexes
+        ) or "（大盤數據暫時無法取得）"
 
-    stock_started = time.perf_counter()
-    stock_quotes = fetch_stock_quotes(TECH_SYMBOLS)
-    stock_ms = int((time.perf_counter() - stock_started) * 1000)
-    stock_tool_entry = _stock_quotes_tool_entry(stock_quotes, stock_ms)
-    stock_lines = "\n".join(
-        f"- {q['symbol']}: 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
-        for q in stock_quotes
-    ) or "（個股報價暫時無法取得）"
-    all_tools = [select_tool_entry, index_tool_entry, stock_tool_entry]
+        stock_started = time.perf_counter()
+        stock_quotes = fetch_stock_quotes(TECH_SYMBOLS)
+        stock_ms = int((time.perf_counter() - stock_started) * 1000)
+        stock_tool_entry = _stock_quotes_tool_entry(stock_quotes, stock_ms)
+        stock_lines = "\n".join(
+            f"- {q['symbol']}: 收盤 {q['close']}, 漲跌 {q['change_percent']:+.2f}%"
+            for q in stock_quotes
+        ) or "（個股報價暫時無法取得）"
+        all_tools = [select_tool_entry, index_tool_entry, stock_tool_entry]
+    else:
+        indexes = []
+        index_block = ""
+        all_tools = [select_tool_entry]
 
     # days_back<=1 keeps the original user_content verbatim when news are fresh
     # (production's daily cron always calls this with days_back=1 via
@@ -742,27 +777,44 @@ def generate_market_summary(days_back: int = 1) -> dict:
         index_label = "[大盤收盤]"
     else:
         period_desc = f"過去 {days_back} 天"
-        coverage_clause = (
-            f"（實際涵蓋日期：{date_range}），並在摘要中註明這份資料涵蓋的日期區間"
-            "；大盤收盤數據是當日漲跌幅，不是這段期間的漲跌幅，摘要中提到指數數字時"
-            "須標註為「當日」，不得表述成整段期間的變化"
-        )
+        if include_quotes:
+            coverage_clause = (
+                f"（實際涵蓋日期：{date_range}），並在摘要中註明這份資料涵蓋的日期區間"
+                "；大盤收盤數據是當日漲跌幅，不是這段期間的漲跌幅，摘要中提到指數數字時"
+                "須標註為「當日」，不得表述成整段期間的變化"
+            )
+        else:
+            coverage_clause = (
+                f"（實際涵蓋日期：{date_range}），並在摘要中註明這份資料涵蓋的日期區間"
+            )
         index_label = "[大盤收盤（當日漲跌）]"
-    user_content = (
-        f"今天日期是 {summary_date}。"
-        f"以下是大盤收盤數據、科技股個股報價與過去 {days_back} 天的新聞資料{coverage_clause}，"
-        f"請產出{period_desc}市場摘要：\n\n"
-        f"{index_label}\n{index_lines}\n\n"
-        f"[科技股個股報價]\n{stock_lines}\n\n"
-        f"{_format_news_block(news)}"
-    )
+
+    if include_quotes:
+        user_content = (
+            f"今天日期是 {summary_date}。"
+            f"以下是大盤收盤數據、科技股個股報價與過去 {days_back} 天的新聞資料{coverage_clause}，"
+            f"請產出{period_desc}市場摘要：\n\n"
+            f"{index_label}\n{index_lines}\n\n"
+            f"[科技股個股報價]\n{stock_lines}\n\n"
+            f"{_format_news_block(news)}"
+        )
+    else:
+        user_content = (
+            f"今天日期是 {summary_date}（非美股交易日，無大盤與個股收盤報價）。"
+            f"以下是過去 {days_back} 天的新聞資料{coverage_clause}，"
+            f"請產出{period_desc}科技股與 AI 新聞摘要：\n\n"
+            f"{_format_news_block(news)}"
+        )
     llm_started = time.perf_counter()
     llm_started_at = datetime.now(timezone.utc).isoformat()
     try:
         response = _client().chat.completions.create(
             model=MODEL,
             messages=[
-                {"role": "system", "content": summary_system_prompt(days_back)},
+                {
+                    "role": "system",
+                    "content": summary_system_prompt(days_back, include_quotes=include_quotes),
+                },
                 {"role": "user", "content": user_content},
             ],
             temperature=0.5,
@@ -841,19 +893,26 @@ def generate_market_summary(days_back: int = 1) -> dict:
 
 def push_daily_summary(refresh: bool = True) -> None:
     """CLI/cron entry: optionally refresh tech stock / AI news, generate the daily
-    summary, then push it to every active subscriber not already notified for
-    today. Skips the push (but still generates) when there is no news to
-    summarize. A single subscriber's send failure does not stop the others
-    and does not mark that subscriber notified, so a retry can resend to
-    them without re-sending to already-notified subscribers (ADR-0007 §4).
+    summary from unpushed news, then push it to every active subscriber not
+    already notified for today.
+
+    Runs every day (including weekends and US market holidays):
+    - On US trading days (`_is_trading_day(_ny_today()) == True`): includes
+      index ETF proxies + 12 tech stock closing quotes + news.
+    - On non-trading days: skips market/stock quotes and produces a pure
+      news-only summary.
+    - Deduplicates news across days via `pushed_date`: skips Groq and push
+      when there is no news (`push_no_news`) or all candidate news were
+      already pushed on an earlier date (`push_no_new_news`).
+    - Marks candidate news with `pushed_date = summary_date` only after at
+      least one subscriber push succeeds (`sent > 0`), and keeps same-day
+      `pushed_date == summary_date` items eligible so a same-day retry for
+      a failed subscriber still receives today's cached summary (ADR-0007 §4).
 
     `refresh=False` skips `refresh_news` (used by the cloud notify-mode
     stage, which runs after a separate sync-mode stage already refreshed the
     news); the default `refresh=True` keeps local `make daily-summary`
-    behavior unchanged.
-
-    Skips entirely (no refresh, no generation, no push) on days the US
-    market didn't trade — see `_is_trading_day()`."""
+    behavior unchanged."""
     trace_start = time.perf_counter()
     trace_id = uuid.uuid4().hex[:12]
     user_message = "push_daily_summary"
@@ -873,22 +932,59 @@ def push_daily_summary(refresh: bool = True) -> None:
         "summary_preview": f"ny_date={ny_date.isoformat()}, trading_day={trading_day}",
     }
     if not trading_day:
-        log.info("not a US trading day, skip market summary (ny_date=%s)", ny_date.isoformat())
+        log.info(
+            "not a US trading day, generating news-only summary without quotes (ny_date=%s)",
+            ny_date.isoformat(),
+        )
+    if refresh:
+        refresh_news(days_back=1)
+
+    summary_date = taipei_today().isoformat()
+    stored_rows = list_stored_news(days_back=1)
+    if not stored_rows:
+        log.info("no news to summarize, skip push (date=%s)", summary_date)
         _save_pipeline_trace(
             trace_id=trace_id,
             trace_ts=datetime.now(timezone.utc).isoformat(),
             trace_start=trace_start,
             user_message=user_message,
-            outcome="non_trading_day",
-            reply=f"非美股交易日（{ny_date.isoformat()}），跳過每日摘要與推播。",
+            outcome="push_no_news",
+            reply=f"當日無科技股或 AI 新聞（{summary_date}），跳過推播。",
             tools=[check_tool_entry],
         )
         return
-    if refresh:
-        refresh_news(days_back=1)
-    result = generate_market_summary(days_back=1)
 
-    summary_date = taipei_today().isoformat()
+    candidate_rows = [
+        row
+        for row in stored_rows
+        if not row.get("pushed_date") or row["pushed_date"] == summary_date
+    ]
+    if not candidate_rows:
+        log.info(
+            "all stored news already pushed on earlier date, skip push (date=%s, stored=%d)",
+            summary_date,
+            len(stored_rows),
+        )
+        _save_pipeline_trace(
+            trace_id=trace_id,
+            trace_ts=datetime.now(timezone.utc).isoformat(),
+            trace_start=trace_start,
+            user_message=user_message,
+            outcome="push_no_new_news",
+            reply=(
+                f"當日無尚未推送的科技股或 AI 新聞（{summary_date}，"
+                f"候選 {len(stored_rows)} 則皆已推送過），跳過推播。"
+            ),
+            tools=[check_tool_entry],
+        )
+        return
+
+    result = generate_market_summary(
+        days_back=1,
+        include_quotes=trading_day,
+        exclude_pushed_before=summary_date,
+    )
+
     if not result["news"]["big7"] and not result["news"]["ai"]:
         log.info("no news to summarize, skip push (date=%s)", summary_date)
         _save_pipeline_trace(
@@ -947,6 +1043,14 @@ def push_daily_summary(refresh: bool = True) -> None:
             continue
         backend.mark_summary_notified(chat_id, summary_date)
         sent += 1
+    if sent > 0:
+        headlines_to_mark = [
+            row["headline"]
+            for row in candidate_rows
+            if row.get("pushed_date") != summary_date
+        ]
+        if headlines_to_mark:
+            backend.mark_news_pushed(headlines_to_mark, summary_date)
     push_ms = int((time.perf_counter() - push_started) * 1000)
 
     push_tool_entry = {

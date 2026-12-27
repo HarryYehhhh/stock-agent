@@ -843,42 +843,55 @@ def test_push_daily_summary_is_idempotent_on_dynamodb_backend(
     assert fake_send.call_count == 1
 
 
-def test_push_daily_summary_skips_entirely_on_non_trading_day(
-    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+def test_push_daily_summary_on_non_trading_day_pushes_news_only_without_quotes(
+    local_store, mock_finnhub, mock_groq, monkeypatch
 ):
+    """Non-trading days (weekends / US holidays) still refresh news and push a
+    news-only summary when there is unpushed news, skipping index/stock quotes."""
     from agent.db.subscribers import subscribe
 
     subscribe("111")
     fake_send = MagicMock()
-    fake_refresh = MagicMock()
+    fake_quote = MagicMock(side_effect=AssertionError("get_quote must not be called on non-trading day"))
+    mock_groq.chat.completions.create.return_value = _text_response("*📰 科技股新聞焦點* 純新聞摘要")
     monkeypatch.setattr(ms, "send_message", fake_send)
-    monkeypatch.setattr(ms, "refresh_news", fake_refresh)
+    monkeypatch.setattr(ms, "get_quote", fake_quote)
     monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
 
     ms.push_daily_summary()
 
-    fake_refresh.assert_not_called()
-    fake_send.assert_not_called()
-    mock_groq.chat.completions.create.assert_not_called()
+    fake_quote.assert_not_called()
+    mock_groq.chat.completions.create.assert_called_once()
+    messages = mock_groq.chat.completions.create.call_args.kwargs["messages"]
+    assert "非美股交易日" in messages[0]["content"]
+    assert "嚴禁編造報價" in messages[0]["content"]
+    assert "[大盤收盤]" not in messages[1]["content"]
+    assert "[科技股個股報價]" not in messages[1]["content"]
+    assert "非美股交易日" in messages[1]["content"]
+
+    fake_send.assert_called_once()
+    pushed_text = fake_send.call_args.args[1]
+    assert "*📈 大盤收盤指標*" not in pushed_text
+    assert pushed_text == "*📰 科技股新聞焦點* 純新聞摘要"
 
 
-def test_push_daily_summary_logs_skip_with_ny_date_not_system_today(local_store, monkeypatch, caplog):
-    """Regression: the skip log must report the NY date `_is_trading_day()`
-    actually evaluated, not `date.today()` (system/UTC date) — Lambda runs
-    in UTC and Taipei 10:00 notify time systematically differs from the NY
-    session date, which would otherwise mislead CloudWatch-log-based
-    healthchecks."""
+def test_push_daily_summary_logs_non_trading_day_with_ny_date_not_system_today(
+    local_store, monkeypatch, caplog
+):
+    """Regression: the non-trading-day log must report the NY date
+    `_is_trading_day()` actually evaluated, not `date.today()` (system/UTC date)."""
     monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
     monkeypatch.setattr(ms, "_ny_today", lambda: date(2099, 3, 1))
+    monkeypatch.setattr(ms, "_fetch_company_news", lambda *a, **k: [])
+    monkeypatch.setattr(ms, "_fetch_tech_news", lambda: [])
 
     with caplog.at_level(logging.INFO):
         ms.push_daily_summary()
 
-    assert any(
-        "not a US trading day" in r.message and "ny_date=2099-03-01" in r.message
-        for r in caplog.records
-    )
-    assert not any(date.today().isoformat() in r.message for r in caplog.records)
+    non_trading_logs = [r.message for r in caplog.records if "not a US trading day" in r.message]
+    assert len(non_trading_logs) == 1
+    assert "ny_date=2099-03-01" in non_trading_logs[0]
+    assert date.today().isoformat() not in non_trading_logs[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1274,28 +1287,36 @@ def test_refresh_news_survives_save_trace_failure(
 # ---------------------------------------------------------------------------
 
 
-def test_push_daily_summary_saves_trace_non_trading_day(local_store, monkeypatch):
+def test_push_daily_summary_saves_trace_on_non_trading_day_push_completed(
+    local_store, mock_finnhub, mock_groq, monkeypatch
+):
+    """On a non-trading day with unpushed news, check_trading_day records
+    result_size=0, generate_market_summary skips quote tools, and push_daily_summary
+    completes with outcome='push_completed'."""
     from agent.db.backend import get_backend
+    from agent.db.subscribers import subscribe
 
+    subscribe("111")
+    mock_groq.chat.completions.create.return_value = _text_response("純新聞摘要")
+    monkeypatch.setattr(ms, "send_message", MagicMock())
     monkeypatch.setattr(ms, "_ny_today", lambda: date(2026, 12, 25))
     monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
 
     ms.push_daily_summary()
 
     traces = get_backend().list_traces(chat_id="__market_summary__")
-    assert len(traces) == 1
-    trace = traces[0]
-    assert trace["outcome"] == "non_trading_day"
-    assert trace["user_message"] == "push_daily_summary"
-    assert trace["iterations"] == 0
-    assert trace["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    assert [t["name"] for t in trace["tools"]] == ["check_trading_day"]
-    chk = trace["tools"][0]
+    push_trace = next(t for t in traces if t["user_message"] == "push_daily_summary")
+    assert push_trace["outcome"] == "push_completed"
+    assert [t["name"] for t in push_trace["tools"]] == ["check_trading_day", "push_subscribers"]
+    chk = push_trace["tools"][0]
     assert json.loads(chk["args"]) == {"ny_date": "2026-12-25"}
     assert chk["result_type"] == "bool"
     assert chk["result_size"] == 0
     assert chk["ok"] is True
-    assert "2026-12-25" in trace["reply"]
+
+    gen_trace = next(t for t in traces if t["user_message"] == "market_summary(days_back=1)")
+    assert gen_trace["outcome"] == "completed"
+    assert [t["name"] for t in gen_trace["tools"]] == ["select_news"]
 
 
 def test_push_daily_summary_saves_trace_push_no_news(
@@ -1402,3 +1423,276 @@ def test_push_daily_summary_survives_save_trace_failure(push_mocks, monkeypatch,
 
     assert push_mocks["send"].call_count == 2
     assert any("save_trace failed" in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Daily news dedup across days, retry semantics, and tool isolation
+# ---------------------------------------------------------------------------
+
+
+def test_push_daily_summary_skips_next_day_when_all_news_already_pushed(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    """Day 1 pushes news and marks all candidate rows pushed_date=Day 1.
+    Day 2 with no new news skips quotes, Groq, and push with outcome='push_no_new_news'
+    (even though each symbol had > MAX_NEWS_PER_SYMBOL stories stored on Day 1)."""
+    from agent.db.backend import get_backend
+    from agent.db.subscribers import subscribe
+
+    subscribe("111")
+    fake_send = MagicMock()
+    mock_groq.chat.completions.create.return_value = _text_response("Day 1 摘要")
+    monkeypatch.setattr(ms, "send_message", fake_send)
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: True)
+
+    current_day = {"d": date(2026, 12, 27)}
+    monkeypatch.setattr(ms, "taipei_today", lambda: current_day["d"])
+
+    ms.push_daily_summary()
+    assert fake_send.call_count == 1
+    assert mock_groq.chat.completions.create.call_count == 1
+
+    # Next day: same news in DB, no fresh items inserted
+    current_day["d"] = date(2026, 12, 28)
+    fake_quote = MagicMock(side_effect=AssertionError("should not fetch quotes when no new news"))
+    monkeypatch.setattr(ms, "get_quote", fake_quote)
+
+    ms.push_daily_summary()
+
+    assert fake_send.call_count == 1
+    assert mock_groq.chat.completions.create.call_count == 1
+    fake_quote.assert_not_called()
+
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    latest_push = next(t for t in traces if t["user_message"] == "push_daily_summary")
+    assert latest_push["outcome"] == "push_no_new_news"
+
+
+def test_push_daily_summary_next_day_only_summarizes_new_unpushed_news(
+    local_store, mock_groq, mock_quotes, monkeypatch
+):
+    """Day 1 pushes Story A. Day 2 has Story A (pushed on Day 1) + Story B (new).
+    Only Story B is fed to Groq and pushed on Day 2."""
+    from agent.db.subscribers import subscribe
+
+    subscribe("111")
+    fake_send = MagicMock()
+    mock_groq.chat.completions.create.side_effect = [
+        _text_response("Day 1 摘要"),
+        _text_response("Day 2 摘要"),
+    ]
+    monkeypatch.setattr(ms, "send_message", fake_send)
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
+
+    current_day = {"d": date(2026, 12, 27)}
+    monkeypatch.setattr(ms, "taipei_today", lambda: current_day["d"])
+
+    day_news = {"stories": [{"headline": "Apple launches product A", "summary": "s", "datetime": 1_800_000_000}]}
+
+    def fake_company_news(symbol, date_from, date_to):
+        return day_news["stories"] if symbol == "AAPL" else []
+
+    monkeypatch.setattr(ms, "_fetch_company_news", fake_company_news)
+    monkeypatch.setattr(ms, "_fetch_tech_news", lambda: [])
+
+    ms.push_daily_summary()
+    assert fake_send.call_count == 1
+
+    # Day 2: Story A still returned by Finnhub, plus brand-new Story B
+    current_day["d"] = date(2026, 12, 28)
+    day_news["stories"] = [
+        {"headline": "Apple launches product A", "summary": "s", "datetime": 1_800_000_000},
+        {"headline": "Apple announces chip B", "summary": "s", "datetime": 1_800_000_100},
+    ]
+
+    ms.push_daily_summary()
+
+    assert fake_send.call_count == 2
+    assert mock_groq.chat.completions.create.call_count == 2
+    day2_user_content = mock_groq.chat.completions.create.call_args.kwargs["messages"][1]["content"]
+    assert "Apple announces chip B" in day2_user_content
+    assert "Apple launches product A" not in day2_user_content
+
+
+def test_push_daily_summary_cross_day_dedup_on_dynamodb_backend(
+    aws, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    """Cross-day news dedup works identically on DynamoDBBackend without schema changes."""
+    from agent.db.backend import get_backend
+    from agent.db.subscribers import subscribe
+
+    subscribe("111")
+    fake_send = MagicMock()
+    mock_groq.chat.completions.create.return_value = _text_response("DynamoDB Day 1 摘要")
+    monkeypatch.setattr(ms, "send_message", fake_send)
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
+
+    current_day = {"d": date(2026, 12, 27)}
+    monkeypatch.setattr(ms, "taipei_today", lambda: current_day["d"])
+
+    ms.push_daily_summary()
+    assert fake_send.call_count == 1
+    assert mock_groq.chat.completions.create.call_count == 1
+
+    # Next day, no new news -> skipped with push_no_new_news
+    current_day["d"] = date(2026, 12, 28)
+    ms.push_daily_summary()
+
+    assert fake_send.call_count == 1
+    assert mock_groq.chat.completions.create.call_count == 1
+    traces = get_backend().list_traces(chat_id="__market_summary__")
+    latest_push = next(t for t in traces if t["user_message"] == "push_daily_summary")
+    assert latest_push["outcome"] == "push_no_new_news"
+
+
+def test_push_daily_summary_two_stage_cloud_sync_then_notify_marks_pushed_only_after_push(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    """Cloud 08:00 sync (`refresh_news`) leaves `pushed_date=None`;
+    10:00 notify (`push_daily_summary(refresh=False)`) pushes and marks `pushed_date`."""
+    from agent.db.subscribers import subscribe
+
+    subscribe("111")
+    fake_send = MagicMock()
+    mock_groq.chat.completions.create.return_value = _text_response("摘要內容")
+    monkeypatch.setattr(ms, "send_message", fake_send)
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: True)
+
+    inserted = ms.refresh_news(days_back=1)
+    assert inserted > 0
+    assert all(row["pushed_date"] is None for row in ms.list_stored_news(days_back=1))
+
+    ms.push_daily_summary(refresh=False)
+
+    assert fake_send.call_count == 1
+    today_iso = ms.taipei_today().isoformat()
+    assert all(row["pushed_date"] == today_iso for row in ms.list_stored_news(days_back=1))
+
+
+def test_push_daily_summary_partial_failure_same_day_retry_delivers_to_failed_subscriber_using_cache(
+    push_mocks, mock_groq
+):
+    """ADR-0007 §4 retry semantics: subscriber 1 succeeds (news marked pushed_date=today),
+    subscriber 2 fails. Same-day retry skips subscriber 1, delivers today's cached
+    summary to subscriber 2 without re-calling Groq."""
+    push_mocks["send"].side_effect = [None, RuntimeError("telegram down")]
+
+    ms.push_daily_summary()
+    assert push_mocks["send"].call_count == 2
+    assert mock_groq.chat.completions.create.call_count == 1
+
+    # Same-day retry: subscriber 2 succeeds, Groq is NOT called again (cache hit)
+    push_mocks["send"].side_effect = None
+    ms.push_daily_summary()
+
+    assert push_mocks["send"].call_count == 3
+    assert mock_groq.chat.completions.create.call_count == 1
+    retried_chat_id = push_mocks["send"].call_args_list[2].args[0]
+    first_succeeded_chat_id = push_mocks["send"].call_args_list[0].args[0]
+    assert retried_chat_id != first_succeeded_chat_id
+
+
+def test_push_daily_summary_all_sends_failed_does_not_mark_news_pushed(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    """If every subscriber push fails (sent == 0), news remain unpushed so the
+    next run (even next day within days_back window) still retries them."""
+    from agent.db.subscribers import subscribe
+
+    subscribe("111")
+    fake_send = MagicMock(side_effect=RuntimeError("telegram outage"))
+    mock_groq.chat.completions.create.return_value = _text_response("摘要內容")
+    monkeypatch.setattr(ms, "send_message", fake_send)
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: True)
+
+    ms.push_daily_summary()
+
+    assert all(row["pushed_date"] is None for row in ms.list_stored_news(days_back=1))
+
+
+def test_push_daily_summary_no_subscribers_does_not_mark_news_pushed(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    """When there are no active subscribers, news must not be marked as pushed."""
+    mock_groq.chat.completions.create.return_value = _text_response("摘要內容")
+    monkeypatch.setattr(ms, "send_message", MagicMock())
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: True)
+
+    ms.push_daily_summary()
+
+    assert all(row["pushed_date"] is None for row in ms.list_stored_news(days_back=1))
+
+
+def test_get_market_summary_tool_unaffected_by_pushed_state_and_cache_isolated_from_news_only(
+    local_store, mock_finnhub, mock_groq, mock_quotes, monkeypatch
+):
+    """1. User calling get_market_summary tool still sees news even after those news
+          were pushed on an earlier day, and does not mark unpushed news as pushed.
+       2. Non-trading-day news-only summary cache does not collide with an on-demand
+          full (with quotes) summary on the same day for the same news set."""
+    from agent.db.subscribers import subscribe
+    from agent.tools.market_summary_tool import get_market_summary
+
+    subscribe("111")
+    mock_groq.chat.completions.create.side_effect = [
+        _text_response("週末純新聞推播版"),
+        _text_response("使用者手動查詢完整版"),
+    ]
+    monkeypatch.setattr(ms, "send_message", MagicMock())
+    monkeypatch.setattr(ms, "_is_trading_day", lambda ny_date: False)
+
+    # 1. Non-trading day push generates and caches news-only summary
+    ms.push_daily_summary()
+    assert mock_groq.chat.completions.create.call_count == 1
+
+    # 2. Same day, user asks via tool -> must NOT hit the news-only cache, must include quotes
+    tool_out = get_market_summary(days_back=1)
+    assert mock_groq.chat.completions.create.call_count == 2
+    assert tool_out["summary"].startswith("*📈 大盤收盤指標*")
+    assert tool_out["summary"].endswith("使用者手動查詢完整版")
+
+    # 3. Next day: user calls tool -> still sees the already-pushed news (unaffected by pushed_date)
+    monkeypatch.setattr(ms, "taipei_today", lambda: date(2026, 12, 28))
+    mock_groq.chat.completions.create.side_effect = [_text_response("隔日手動查詢版")]
+    tool_out_next_day = get_market_summary(days_back=1)
+    assert tool_out_next_day["summary"].endswith("隔日手動查詢版")
+
+
+def test_sqlite_migrates_legacy_news_table_without_pushed_date_column(tmp_path):
+    """Pre-existing SQLite DBs without `pushed_date` on `news` auto-migrate on open."""
+    from agent.db.backend import LocalSQLiteBackend
+
+    db_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE news (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                symbol TEXT,
+                headline TEXT NOT NULL UNIQUE,
+                summary TEXT NOT NULL,
+                url TEXT,
+                published_at TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                source TEXT,
+                high_credibility INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO news (category, symbol, headline, summary, published_at, fetched_at)
+            VALUES ('big7', 'AAPL', 'Legacy Apple story', 's', '2026-12-27T00:00:00+08:00', '2026-12-27T00:00:00+00:00')
+            """
+        )
+
+    backend = LocalSQLiteBackend(db_path)
+    rows = backend.list_news_since("2026-12-26")
+    assert len(rows) == 1
+    assert rows[0]["headline"] == "Legacy Apple story"
+    assert rows[0]["pushed_date"] is None
+
+    backend.mark_news_pushed(["Legacy Apple story"], "2026-12-27")
+    rows_after = backend.list_news_since("2026-12-26")
+    assert rows_after[0]["pushed_date"] == "2026-12-27"

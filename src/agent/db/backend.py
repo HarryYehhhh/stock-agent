@@ -136,6 +136,8 @@ class StorageBackend(Protocol):
 
     def list_news_since(self, published_from: str) -> list[dict]: ...
 
+    def mark_news_pushed(self, headlines: list[str], pushed_date: str) -> None: ...
+
     def insert_market_summary(
         self,
         summary: str,
@@ -284,12 +286,14 @@ class LocalSQLiteBackend:
                     published_at TEXT NOT NULL,
                     fetched_at TEXT NOT NULL,
                     source TEXT,
-                    high_credibility INTEGER NOT NULL DEFAULT 0
+                    high_credibility INTEGER NOT NULL DEFAULT 0,
+                    pushed_date TEXT
                 )
                 """
             )
-            # Migrate pre-existing DBs created before source/high_credibility
-            # existed. Old rows get source=NULL, high_credibility=0.
+            # Migrate pre-existing DBs created before source/high_credibility/
+            # pushed_date existed. Old rows get source=NULL, high_credibility=0,
+            # pushed_date=NULL (unpushed).
             news_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(news)")
             }
@@ -299,6 +303,8 @@ class LocalSQLiteBackend:
                 conn.execute(
                     "ALTER TABLE news ADD COLUMN high_credibility INTEGER NOT NULL DEFAULT 0"
                 )
+            if "pushed_date" not in news_columns:
+                conn.execute("ALTER TABLE news ADD COLUMN pushed_date TEXT")
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_news_published
@@ -828,7 +834,7 @@ class LocalSQLiteBackend:
             rows = conn.execute(
                 """
                 SELECT id, category, symbol, headline, summary, url, published_at,
-                       source, high_credibility
+                       source, high_credibility, pushed_date
                 FROM news
                 WHERE published_at >= ?
                 ORDER BY published_at DESC
@@ -839,6 +845,16 @@ class LocalSQLiteBackend:
             {**dict(row), "high_credibility": bool(row["high_credibility"])}
             for row in rows
         ]
+
+    def mark_news_pushed(self, headlines: list[str], pushed_date: str) -> None:
+        """Mark news rows (identified by unique headline) as pushed on `pushed_date`."""
+        if not headlines:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE news SET pushed_date = ? WHERE headline = ?",
+                [(pushed_date, h) for h in set(headlines)],
+            )
 
     def insert_market_summary(
         self,
@@ -1579,9 +1595,25 @@ class DynamoDBBackend:
                 "published_at": item["published_at"],
                 "source": item.get("source"),
                 "high_credibility": bool(item.get("high_credibility")),
+                "pushed_date": item.get("pushed_date"),
             }
             for item in items
         ]
+
+    def mark_news_pushed(self, headlines: list[str], pushed_date: str) -> None:
+        """Mark existing NewsTable items as pushed on `pushed_date` without
+        changing table schema or creating orphan items."""
+        for headline in set(headlines):
+            try:
+                self._news.update_item(
+                    Key={"headline": headline},
+                    UpdateExpression="SET pushed_date = :d",
+                    ConditionExpression="attribute_exists(headline)",
+                    ExpressionAttributeValues={":d": pushed_date},
+                )
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
 
     def insert_market_summary(
         self,

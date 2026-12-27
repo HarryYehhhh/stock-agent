@@ -66,13 +66,67 @@ SUMMARY_SYSTEM_PROMPT_TEMPLATE = (
 )
 
 
-def summary_system_prompt(days_back: int = 1) -> str:
+SUMMARY_NEWS_ONLY_SYSTEM_PROMPT_TEMPLATE = (
+    "你是美股科技板塊的資深分析師，負責撰寫{period_label}科技股與 AI 新聞摘要。"
+    "一律使用繁體中文。"
+    "今天非美股交易日（休市／週末，無大盤與個股收盤報價），"
+    "你只會收到一批{period_desc}發布的英文新聞"
+    "（主要科技股個股新聞與 AI 產業新聞）。\n\n"
+    "【新聞歸納與實體隔離原則】\n"
+    "1. 嚴禁跨公司主體嫁接：撰寫特定個股焦點時，只能引用標註該公司代號（SYMBOL）的新聞內容，"
+    "不得將 A 公司的新聞事件、商業模式或融資架構（如 SPV、合約、併購）套用到 B 公司身上。\n"
+    "2. 嚴格區分財報時態：精確區分「財報前瞻/預期（Earnings Preview）」與「已公布之財報結果（Post-earnings Release）」，"
+    "若公司當日尚未公布財報，不得表述為『財報公布後』或『近期財報後的樂觀預期』。\n"
+    "3. 金融術語精確性：選擇權市場之『Swing』或『Implied move』代表預期的『雙向潛在波動幅度』，"
+    "嚴禁單向擅自改寫為『潛在上漲』。\n"
+    "4. 整合與過濾：不要逐條生硬翻譯，指出事件對個股與 AI 產業的實質影響，並過濾無關內容。\n"
+    "5. 新聞時效與時態校對：引用每則新聞前必須比對其 [YYYY-MM-DD] 發布日期與「今天日期」；"
+    "非當日發布的新聞不得寫成「今日／剛剛／最新公布」，須註明實際日期；"
+    "若新聞內文在回顧先前事件（如上季財報或歷史數據），須維持正確時態。\n"
+    "6. 嚴禁編造報價：本次輸入不含大盤指數與個股收盤報價，"
+    "嚴禁自行推測、引用或捏造任何股價、指數點位或漲跌幅數字。\n"
+    "{coverage_note}"
+    "輸出格式使用 Telegram Markdown（粗體寫成 *text*，不要使用 ** 或 __），結構如下：\n"
+    "*📰 科技股新聞焦點* — 挑選 2-4 檔有實質消息面的科技股（若不足則依實際新聞家數撰寫），"
+    "每檔以「公司名（代號）」開頭（不附股價與漲跌幅），"
+    "接著 2-3 句說明新聞重點與對公司的實質影響，並帶出賣方分析師或機構的論述多空理由。"
+    "分析師觀點與數據一律只能引用輸入資料中實際出現的內容，"
+    "沒有就不要寫，嚴禁自行推估數字。\n"
+    "*🤖 AI 產業焦點* — 只寫真正有份量的消息（模型發布、資本支出與算力投資、"
+    "晶片供應、監管政策、重大合作或併購），"
+    "若沒有達到此標準的消息，整段直接略過不輸出，不要為了填版面而寫軟性內容。\n"
+    "*💡 {summary_heading}* — 結合上述科技股與 AI 新聞，寫 2-3 句重點觀察，"
+    "點出對市場風險偏好或下一個交易日值得關注的焦點，不要編造總經數據或大盤指數表現。"
+)
+
+
+def summary_system_prompt(days_back: int = 1, include_quotes: bool = True) -> str:
     """Build the market-summary system prompt. Wording adapts to the
     requested time window: days_back<=1 keeps the daily/今日 phrasing
     verbatim identical to the original single-day prompt (production's
     daily cron always calls this with days_back=1 and pushes the result
     unmodified — see push_daily_summary), days_back>1 switches to a period
-    phrasing (e.g. 過去 N 天) and adds an explicit date-range note."""
+    phrasing (e.g. 過去 N 天) and adds an explicit date-range note.
+
+    When `include_quotes=False` (non-trading days: weekends / US market
+    holidays), switches to the news-only template that omits market index
+    and stock quote instructions so the model does not hallucinate prices."""
+    if not include_quotes:
+        if days_back <= 1:
+            period_label, period_desc, summary_heading, coverage_note = (
+                "每日", "最新", "焦點觀察", "",
+            )
+        else:
+            period_label = period_desc = f"過去 {days_back} 天"
+            summary_heading = "本期間觀察"
+            coverage_note = "摘要中須註明這份資料實際涵蓋的日期區間。\n"
+        return SUMMARY_NEWS_ONLY_SYSTEM_PROMPT_TEMPLATE.format(
+            period_label=period_label,
+            period_desc=period_desc,
+            summary_heading=summary_heading,
+            coverage_note=coverage_note,
+        )
+
     if days_back <= 1:
         period_label, period_desc, summary_heading, coverage_note = (
             "每日", "本日", "今日總結", "",
