@@ -21,6 +21,11 @@
         </div>
       </div>
 
+      <nav class="view-tabs" role="tablist" aria-label="主視圖切換" id="view-tabs">
+        <button type="button" role="tab" class="view-tab active" id="view-tab-workflows" data-view="workflows" aria-selected="true">Workflows &amp; Traces</button>
+        <button type="button" role="tab" class="view-tab" id="view-tab-tables" data-view="tables" aria-selected="false">Data Tables</button>
+      </nav>
+
       <nav class="task-tabs" role="tablist" aria-label="核心任務藍圖切換" id="task-tabs"></nav>
 
       <div class="topbar-env">
@@ -35,7 +40,7 @@
       <button type="button" class="btn btn-sm" id="retry-connect-btn">重試連線</button>
     </div>
 
-    <main class="main-content">
+    <main class="main-content" id="workflows-view">
       <!-- Top half: Interactive Workflow Diagram + Node Inspector -->
       <section class="panel workflow-section" aria-label="任務流程藍圖">
         <div class="panel-header">
@@ -180,9 +185,127 @@
         </div>
       </section>
     </main>
+
+    <main class="main-content hidden" id="tables-view" aria-label="資料表唯讀瀏覽器">
+      <section class="panel tables-shell">
+        <div class="tables-workspace">
+          <aside class="tables-sidebar" aria-label="資料表清單">
+            <div class="tables-sidebar-head">
+              <div>
+                <h2>資料表總覽</h2>
+                <p class="panel-subtitle" id="tables-count-note">手動載入全系統資料表（不自動輪詢）</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="tables-refresh-list-btn">重新整理清單</button>
+            </div>
+            <div class="tables-list" id="tables-list" role="listbox" aria-label="選擇資料表">
+              <div class="empty-cell">切換至此頁籤後載入資料表清單...</div>
+            </div>
+          </aside>
+
+          <div class="tables-main">
+            <div class="tables-error-banner hidden" id="tables-error-banner" role="alert">
+              <span id="tables-error-text"></span>
+              <button type="button" class="btn btn-sm" id="tables-retry-btn">重試</button>
+            </div>
+
+            <div class="table-header-card" id="table-header-card">
+              <div class="table-header-top">
+                <div>
+                  <div class="table-title-row">
+                    <h2 id="table-active-label">請從左側選擇資料表</h2>
+                    <code class="table-slug-badge hidden" id="table-active-slug"></code>
+                    <span class="strategy-badge hidden" id="table-strategy-badge"></span>
+                  </div>
+                  <p class="panel-subtitle" id="table-active-desc">純唯讀瀏覽器，支援有界分頁、PK/GSI 查詢、TTL 台灣時間換算與完整 JSON 檢視。</p>
+                </div>
+                <div class="table-count-box hidden" id="table-count-box">
+                  <span class="table-count-display" id="table-count-display"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="table-exact-count-btn">精確計數</button>
+                </div>
+              </div>
+              <div class="table-schema-bar hidden" id="table-schema-bar"></div>
+            </div>
+
+            <form class="filter-bar hidden" id="table-filter-form" autocomplete="off">
+              <label class="filter-field" id="table-pk-field">
+                <span id="table-pk-label">PK</span>
+                <input type="text" id="table-filter-pk" name="pk" placeholder="輸入主鍵值精確查詢" />
+              </label>
+
+              <label class="filter-field hidden" id="table-gsi-field">
+                <span id="table-gsi-label">GSI</span>
+                <div id="table-gsi-control"></div>
+              </label>
+
+              <label class="filter-field">
+                <span>關鍵字 (q)</span>
+                <input type="text" id="table-filter-q" name="q" placeholder="不分大小寫子字串搜尋" />
+              </label>
+
+              <label class="filter-field filter-field-sm">
+                <span>每頁筆數</span>
+                <select id="table-filter-limit" name="limit">
+                  <option value="10">10</option>
+                  <option value="25" selected>25</option>
+                  <option value="50">50</option>
+                </select>
+              </label>
+
+              <div class="filter-buttons">
+                <button type="submit" class="btn btn-primary">查詢</button>
+                <button type="button" class="btn btn-ghost" id="table-filter-reset-btn">重設</button>
+              </div>
+            </form>
+
+            <div class="table-query-note hidden" id="table-query-note"></div>
+
+            <div class="tables-content-split" id="tables-content-split">
+              <div class="tables-rows-pane">
+                <div class="table-wrap tables-data-wrap">
+                  <table class="trace-table data-rows-table" id="data-rows-table">
+                    <thead id="data-rows-thead"></thead>
+                    <tbody id="data-rows-tbody">
+                      <tr>
+                        <td class="empty-cell">請從左側選擇資料表。</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="table-pagination hidden" id="table-pagination">
+                  <span class="pagination-info" id="table-pagination-info"></span>
+                  <div class="pagination-actions">
+                    <button type="button" class="btn btn-sm" id="table-prev-btn" disabled>上一頁</button>
+                    <button type="button" class="btn btn-sm" id="table-next-btn" disabled>下一頁</button>
+                  </div>
+                </div>
+              </div>
+
+              <aside class="json-drawer hidden" id="table-json-drawer" aria-label="完整 JSON 檢視面板">
+                <div class="json-drawer-head">
+                  <div>
+                    <h3 id="json-drawer-title">資料列 JSON</h3>
+                    <div class="json-drawer-sub" id="json-drawer-sub"></div>
+                  </div>
+                  <div class="json-drawer-actions">
+                    <button type="button" class="btn btn-sm hidden" id="json-jump-trace-btn">開啟 Trace 收據</button>
+                    <button type="button" class="btn btn-sm" id="json-copy-btn">複製 JSON</button>
+                    <span class="copy-feedback hidden" id="json-copy-feedback"></span>
+                    <button type="button" class="btn btn-ghost btn-sm" id="json-close-btn" title="快捷鍵 Esc">關閉</button>
+                  </div>
+                </div>
+                <div class="json-ttl-banner hidden" id="json-ttl-banner"></div>
+                <pre class="json-pre" id="json-pre"></pre>
+              </aside>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
   <script src="/workflows/assets/workflows.js"></script>
+  <script src="/workflows/assets/tables.js"></script>
   <script src="/workflows/assets/app.js"></script>
 </body>
 </html>

@@ -15,6 +15,16 @@ Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
 <!-- 新條目從這裡開始 -->
 
+## 2026-12-27 — dashboard-table-explorer — evaluator — ✅ Pass
+- 連結：docs/specs/dashboard-table-explorer.md / docs/contracts/dashboard-table-explorer.md / docs/qa-reports/dashboard-table-explorer.md
+- 驗證：Unit 670/670 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 698/698 passed）；E2E/Smoke pass（臨時 SQLite 與 `moto` DynamoDB 在 `DASHBOARD_READ_ONLY=1` 下 `TestClient` 實測 `/api/tables`、`/count`、`/rows`、XSS payload、過期 TTL、巢狀 `Decimal`/`set`/`bytes`、`403` 寫入護欄、Path Traversal 與無效 cursor `422`，另以 Node.js 驗證 `tables.js`/`app.js`/`workflows.js` 零語法錯誤與 `formatTtlTaipei` UTC+8 行為）；External Smoke not requested（blocking: false）
+- 備註：於本機唯讀 Workflow & Trace 觀測網站新增「Data Tables」全資料表瀏覽器（`src/agent/dashboard/tables_service.py`、`router.py`、`static/tables.js` 與導覽/樣式整合），支援 DynamoDB 11 張表（`DescribeTable` 0 RCU 近似筆數＋按需有界精確計數）與 SQLite 12 張表（含 `market-summaries`，`PRAGMA query_only = ON`）、GSI/PK 優先與有界分頁（`limit<=50`）、`ttl` UTC+8 過期標註、完整 JSON Drawer 與 `traces` 跳轉收據連結；`local_server.py` 同步擴展 `DASHBOARD_READ_ONLY=1` 唯讀白名單。`infra/template.yaml`、`Dockerfile`、`pyproject.toml`、`backend.py` 皆零變動。循環次數 1；🔴 0、🟡 2（W1 偽造 `lek` 鍵名回 503 非 422；W2 `news` `market_summary` 無 `q` 時單頁掃描未顯示繼續掃描提示）、🟢 2。可合併。
+
+## 2026-12-27 — dashboard-table-explorer — planner — 📋 Spec & Contract 完成
+- 連結：docs/specs/dashboard-table-explorer.md / docs/contracts/dashboard-table-explorer.md
+- 驗證：Unit not required；Integration not required；E2E not required；External Smoke not requested（blocking: false）
+- 備註：沿用 ADR-0015 規劃本機唯讀全資料表瀏覽器（Data Table Explorer），涵蓋 11 張 DynamoDB 資料表與 SQLite 獨有 `market-summaries` 表，定義 `DescribeTable` 免費近似筆數＋單表有界精確計數、GSI 優先有界分頁（`limit<=50`）、`Decimal` 遞迴序列化、`ttl` UTC+8 過期標註與 `DASHBOARD_READ_ONLY=1` 護欄；IaC、`Dockerfile`、`pyproject.toml` 與 `backend.py` 皆零變動。
+
 ## 2026-12-25 — workflow-trace-dashboard — evaluator — ✅ Pass
 - 連結：docs/specs/workflow-trace-dashboard.md / docs/contracts/workflow-trace-dashboard.md / docs/decisions/0015-local-readonly-workflow-trace-dashboard.md / docs/qa-reports/workflow-trace-dashboard.md
 - 驗證：Unit 648/648 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 676/676 passed）；E2E/Smoke + Browser QA pass（臨時 SQLite 實測 `sync_earnings()` 與 `_notify_local()` 落地 `__earnings_reminder__` Trace 含 token 遮罩與最大 1,923 bytes、`TestClient` 驗證 `/workflows` 與 `/api/{meta,traces}`、Asia/Taipei `since` 邊界、Path Traversal `404`/`403` 防護、`DASHBOARD_READ_ONLY=1` `403` 護欄、XSS payload 安全回傳與 `python -m agent.trace list/show`，另以 Node.js 與實機瀏覽器截圖驗證三大 Workflow 流程圖、路徑高亮、Harbor Receipt 呈現與零 JS 錯誤）；External Smoke not requested（blocking: false）
