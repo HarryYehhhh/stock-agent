@@ -1,6 +1,6 @@
 """Tests for the `make deploy` pre-flight guard (scripts/deploy-guard.sh).
 
-Background (see docs/decisions): 2026-07-29 事故——本機一份過期的
+Background (see docs/CHANGELOG.md, deploy-guard): 2026-07-29 事故——本機一份過期的
 checkout 跑了 `make deploy`，CloudFormation 判定 template 裡沒有的資源被
 移除，直接刪掉了兩張 DynamoDB 表。這裡驗證 guard 能在跑 `sam deploy` 之前
 擋掉 (1) 工作區 dirty (2) HEAD 落後 origin/main 這兩種情境，且乾淨/同步時

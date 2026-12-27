@@ -1,6 +1,6 @@
 """CLI entry point: python -m agent.audit <dump|judge> [options].
 
-See agent.audit (package docstring) and docs/decisions/0010-snapshot-audit-offline-llm-judge.md.
+See agent.audit (package docstring) and docs/CHANGELOG.md (snapshot-audit).
 """
 
 from __future__ import annotations

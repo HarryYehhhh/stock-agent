@@ -41,11 +41,11 @@ description: >-
      - **Findings**（🔴 Critical / 🟡 Warnings / 🟢 Suggestions / ✅ What looks good）
      - **結論**（是否可合併、後續建議）
 3. **更新 CHANGELOG**：
-   - 在 `docs/changelog.d/<YYYY-MM-DD>-<feature-name>.md` 建立獨立碎片檔（合併進 `main` 後由 GitHub Actions 自動彙整至 `docs/CHANGELOG.md`）：
+   - 在 `docs/changelog.d/<YYYY-MM-DD>-<feature-name>.md` 建立獨立碎片檔（合併進 `main` 後由 GitHub Actions 自動彙整至 `docs/CHANGELOG.md`）。CHANGELOG 只記錄改動原因、主要變更與方案取捨，詳細測試數據留在 QA Report：
    ```markdown
    ## YYYY-MM-DD — <feature-name> — evaluator — ✅ Pass (或 ⚠️ Pass with issues / 🔴 Fail)
    - 連結：docs/qa-reports/<feature-name>.md
-   - 驗證：Unit <result>；Integration <not required / pass / fail>；E2E <not required / pass / fail>；External Smoke <not requested / pass / fail>（blocking: false）
-   - 備註：循環次數、未解問題、修改範圍摘要
+   - 決策：（選填；僅在涉及架構或方案取捨時填寫，2~3 句講清楚前因後果與代價）
+   - 備註：為什麼有這次改動、主要變更摘要與後續工作（若有）
    ```
 4. **交付**：Feature workflow 預設不自動 commit 或開 PR，留待開發者檢視。

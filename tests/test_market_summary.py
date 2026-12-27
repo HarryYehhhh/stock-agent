@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -1652,7 +1652,8 @@ def test_get_market_summary_tool_unaffected_by_pushed_state_and_cache_isolated_f
     assert tool_out["summary"].endswith("使用者手動查詢完整版")
 
     # 3. Next day: user calls tool -> still sees the already-pushed news (unaffected by pushed_date)
-    monkeypatch.setattr(ms, "taipei_today", lambda: date(2026, 12, 28))
+    next_day = ms.taipei_today() + timedelta(days=1)
+    monkeypatch.setattr(ms, "taipei_today", lambda: next_day)
     mock_groq.chat.completions.create.side_effect = [_text_response("隔日手動查詢版")]
     tool_out_next_day = get_market_summary(days_back=1)
     assert tool_out_next_day["summary"].endswith("隔日手動查詢版")
