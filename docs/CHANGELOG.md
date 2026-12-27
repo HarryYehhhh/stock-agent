@@ -15,6 +15,11 @@ Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
 <!-- 新條目從這裡開始 -->
 
+## 2026-12-27 — auto-merge-changelog-fragments — evaluator — ✅ Pass
+- 連結：docs/qa-reports/auto-merge-changelog-fragments.md
+- 驗證：Unit 696/696 passed（含新增 `tests/test_merge_changelog_fragments.py` 16/16，regression 全綠）；Integration not required；E2E/Smoke pass（系統 `python3` 3.9.6 對真實 `docs/CHANGELOG.md` 複本實跑驗證乾淨插入獨立 marker 下方並刪除碎片；`node --check` 與 6 情境 JS 行為模擬全過）；External Smoke not requested（blocking: false）
+- 備註：移除 `.github/workflows/auto-merge.yml` 無效 `check_suite` trigger 並拆分為 `wait-checks`（per-PR concurrency）與 `merge`（全域 `auto-merge-main` 佇列 + 409/405/`mergeable=null` 退避重試 + `dirty` 衝突留言 + `merged == 'true'` guard）；新增 `scripts/merge_changelog_fragments.py`（純 stdlib + `MARKER_LINE_RE` 獨立行匹配）、`.github/workflows/assemble-changelog.yml` 與 `docs/changelog.d/` 碎片機制以消除並行 PR 在 `docs/CHANGELOG.md` 的文字衝突，並同步更新 `AGENTS.md` / `CLAUDE.md` / `.agents/skills/` 指引。循環次數 2（Round 1 檢出 `find(MARKER)` 誤中標頭行內說明文字並修復重驗通過）；🔴 0、🟡 0、🟢 1。可合併。
+
 ## 2026-12-27 — daily-news-push — evaluator — ✅ Pass
 - 連結：docs/qa-reports/daily-news-push.md
 - 驗證：Unit 658/658 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 29/29 passed（`tests/test_local_integration.py` 本地 SQLite + Finnhub HTTP stub 全綠，合計 687/687 passed）；E2E/Smoke pass（獨立驗證 SQLite 舊表自動遷移 `pushed_date`、重複 `insert_news` 保留 `pushed_date`、DynamoDB `attribute_exists(headline)` 條件更新、非交易日純新聞 Prompt 與 `nq:` 快取隔離、`node --check workflows.js`）；External Smoke not requested（blocking: false）
