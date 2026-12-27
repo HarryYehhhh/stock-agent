@@ -49,6 +49,7 @@ TASK_DEFINITIONS: list[dict[str, Any]] = [
             "groq_error",
             "non_trading_day",
             "push_no_news",
+            "push_no_new_news",
             "push_no_subscribers",
             "push_already_notified",
             "push_completed",

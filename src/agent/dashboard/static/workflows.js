@@ -92,14 +92,14 @@
           stage: "10:00 交易日閘道",
           title: "美股交易日檢查",
           summary:
-            "以美東日期 _ny_today()（台灣 10:00 對應美東前一日 22:00 收盤後）判斷是否為美股交易日：週末或 Finnhub 全日休市（tradingHour 為空）即略過推播，半日市照常推播。",
+            "以美東日期 _ny_today()（台灣 10:00 對應美東前一日 22:00 收盤後）判斷是否為美股交易日：交易日輸出完整版（含大盤 ETF + 12 檔科技股報價 + 新聞）；非交易日（週末或 Finnhub 全日休市）略過大盤與個股報價，僅整理純新聞摘要。",
           file: "src/agent/market_summary.py",
           func: "push_daily_summary() -> _is_trading_day(_ny_today())",
           schedule: "每日 10:00 Asia/Taipei（NotifySchedule）",
           tables: ["earnings-agent-traces"],
           apis: ["Finnhub GET /stock/market-holiday?exchange=US"],
-          cacheOrEarlyStop: "非交易日立即早停（non_trading_day）；Finnhub 查詢失敗採 fail-open 視為交易日。",
-          outcomes: ["non_trading_day", "push_completed", "push_no_news", "push_no_subscribers", "push_already_notified", "push_partial_error"],
+          cacheOrEarlyStop: "Finnhub 查詢失敗採 fail-open 視為交易日；非交易日不早停，改以純新聞模式生成摘要（歷史 Trace 仍相容 non_trading_day）。",
+          outcomes: ["non_trading_day", "push_completed", "push_no_news", "push_no_new_news", "push_no_subscribers", "push_already_notified", "push_partial_error"],
           toolNames: ["check_trading_day"],
           writesTrace: true,
         },
@@ -168,8 +168,8 @@
             "earnings-agent-earnings-notifications（TTL 30d）",
           ],
           apis: ["Telegram Bot API /sendMessage"],
-          cacheOrEarlyStop: "無新聞（push_no_news）、無訂閱者（push_no_subscribers）或全已通知（push_already_notified）皆早停；部分失敗記 push_partial_error。",
-          outcomes: ["push_completed", "push_no_news", "push_no_subscribers", "push_already_notified", "push_partial_error"],
+          cacheOrEarlyStop: "無新聞（push_no_news）、候選新聞皆已推送過（push_no_new_news）、無訂閱者（push_no_subscribers）或全已通知（push_already_notified）皆早停；部分失敗記 push_partial_error。",
+          outcomes: ["push_completed", "push_no_news", "push_no_new_news", "push_no_subscribers", "push_already_notified", "push_partial_error"],
           toolNames: ["push_subscribers"],
           writesTrace: true,
         },
@@ -624,6 +624,7 @@
           res.ms_push_subscribers = "success";
         } else if (
           outcome === "push_no_news" ||
+          outcome === "push_no_new_news" ||
           outcome === "push_no_subscribers" ||
           outcome === "push_already_notified"
         ) {
@@ -835,6 +836,7 @@
       val === "off_topic" ||
       val === "sync_empty" ||
       val === "push_no_news" ||
+      val === "push_no_new_news" ||
       val === "push_no_subscribers" ||
       val === "push_already_notified" ||
       val === "notify_no_earnings" ||

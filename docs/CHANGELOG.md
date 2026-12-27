@@ -15,6 +15,11 @@ Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
 <!-- 新條目從這裡開始 -->
 
+## 2026-12-27 — daily-news-push — evaluator — ✅ Pass
+- 連結：docs/qa-reports/daily-news-push.md
+- 驗證：Unit 658/658 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 29/29 passed（`tests/test_local_integration.py` 本地 SQLite + Finnhub HTTP stub 全綠，合計 687/687 passed）；E2E/Smoke pass（獨立驗證 SQLite 舊表自動遷移 `pushed_date`、重複 `insert_news` 保留 `pushed_date`、DynamoDB `attribute_exists(headline)` 條件更新、非交易日純新聞 Prompt 與 `nq:` 快取隔離、`node --check workflows.js`）；External Smoke not requested（blocking: false）
+- 備註：每日新聞推播改為每天（含週末與美股休市日）抓取與檢查，新增 `pushed_date` 跨日去重機制（SQLite 自動 `ALTER TABLE` 遷移、DynamoDB 沿用 `NewsTable` 零 IaC 變更），僅於有未推送新新聞時呼叫 Groq 並於推播成功後標記（無新新聞早停記 `push_no_new_news`、同日部分失敗重試相容 ADR-0007 §4、不影響 `get_market_summary` 工具且以 `nq:` 前綴隔離快取）；非美股交易日略過大盤與個股報價改走純新聞摘要 Prompt，Dashboard 同步支援 `push_no_new_news` 並保留歷史 `non_trading_day` 相容性。循環次數 1；🔴 0、🟡 0、🟢 1。可合併。
+
 ## 2026-12-27 — dashboard-table-explorer — evaluator — ✅ Pass
 - 連結：docs/specs/dashboard-table-explorer.md / docs/contracts/dashboard-table-explorer.md / docs/qa-reports/dashboard-table-explorer.md
 - 驗證：Unit 670/670 passed（預設 TZ 與 `TZ=UTC` 皆全過，`pytest tests/ --ignore=tests/test_local_integration.py`）；Integration 28/28 passed（`tests/test_local_integration.py` 全綠，合計 698/698 passed）；E2E/Smoke pass（臨時 SQLite 與 `moto` DynamoDB 在 `DASHBOARD_READ_ONLY=1` 下 `TestClient` 實測 `/api/tables`、`/count`、`/rows`、XSS payload、過期 TTL、巢狀 `Decimal`/`set`/`bytes`、`403` 寫入護欄、Path Traversal 與無效 cursor `422`，另以 Node.js 驗證 `tables.js`/`app.js`/`workflows.js` 零語法錯誤與 `formatTtlTaipei` UTC+8 行為）；External Smoke not requested（blocking: false）

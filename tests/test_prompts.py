@@ -120,6 +120,24 @@ def test_summary_system_prompt_has_no_volume_selection_criterion():
     assert "Big 7" not in prompt
 
 
+def test_summary_system_prompt_news_only_for_non_trading_day():
+    """非美股交易日（include_quotes=False）Prompt 須略過大盤與個股報價要求，
+    明確禁止編造股價或漲跌幅，同時保留新聞實體隔離與時態校對原則。"""
+    prompt = prompts.summary_system_prompt(1, include_quotes=False)
+
+    assert "非美股交易日" in prompt
+    assert "嚴禁編造報價" in prompt
+    assert "嚴禁跨公司主體嫁接" in prompt
+    assert "嚴格區分財報時態" in prompt
+    assert "*📰 科技股新聞焦點*" in prompt
+    assert "*🤖 AI 產業焦點*" in prompt
+    assert "*💡 焦點觀察*" in prompt
+    # Must not instruct the model to output price/change or index movement
+    assert "$價格 +X.X%" not in prompt
+    assert "|漲跌幅| ≥ 2%" not in prompt
+    assert "結合大盤指數漲跌" not in prompt
+
+
 # 以下三則測試對應 ADR-0009 拆遷表 S11/S14/S15/S20：這些規則已從
 # SYSTEM_INSTRUCTION MOVE 到 knowledge/playbooks/，斷言改鎖 playbook 檔案內容。
 
