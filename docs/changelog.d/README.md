@@ -10,11 +10,13 @@
 
 ## 條目格式
 
+CHANGELOG 僅記錄**改動原因、變更摘要與方案取捨（`- 決策：`）**，詳細測試數據與驗證內容請至對應 `docs/qa-reports/` 查閱。
+
 ```markdown
 ## YYYY-MM-DD — <sprint 或 feature> — <agent> — <一句話結果>
 - 連結：docs/qa-reports/<name>.md
-- 驗證：Unit <result>；Integration <not required / pass / fail>；E2E <not required / pass / fail>；External Smoke <not requested / pass / fail>（blocking: <true/false>）
-- 備註：循環次數、未解問題、後續工作（若有）
+- 決策：（選填；僅在涉及架構或方案取捨時填寫，2~3 句講清楚選了什麼、為什麼不選其他方案，以及取捨／代價，不寫技術實作細節）
+- 備註：為什麼有這次改動、主要變更摘要與後續工作（若有）
 ```
 
 ## 自動彙整機制

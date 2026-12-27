@@ -2,7 +2,7 @@
 
 DynamoDB is the source of truth for Telegram-input tables (watchlist,
 subscribers); this module scans both fully, then overwrites the local sqlite
-copies in a single transaction. See docs/decisions/0005-dynamodb-source-of-truth-downsync.md.
+copies in a single transaction. See docs/CHANGELOG.md (dynamodb-downsync).
 
 Run with:
     PYTHONPATH=src uv run python -m agent.db.download_remote_store

@@ -23,8 +23,8 @@ make sync-from-dynamodb
 
 完整覆蓋本地 `watchlist`、`subscribers` 兩張表：先把 DynamoDB 兩表全量 scan 進
 記憶體，全部成功後才在單一 sqlite transaction 內覆蓋本地兩表並 commit；雲端刪掉
-的本地也會跟著刪除（嚴格鏡射）。任何一步失敗都不會留下半空表，見
-`docs/decisions/0005-dynamodb-source-of-truth-downsync.md`。
+的本地也會跟著刪除（嚴格鏡射）。任何一步失敗都不會留下半空表，決策背景見
+`docs/CHANGELOG.md`（`2026-07-24 — dynamodb-downsync`）。
 
 範本檔案：`scripts/com.earnings-agent.downsync.plist`（呼叫
 `scripts/run-downsync.sh`，先 `source .env` 載入 `LOCAL_STORE_PATH` 等變數，再跑

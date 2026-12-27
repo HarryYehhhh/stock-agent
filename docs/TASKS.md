@@ -34,7 +34,7 @@
 - **本地（launchd 兩個排程）**：
   - **00:00 下行**：`make sync-from-dynamodb`（`agent.db.download_remote_store`）把 DynamoDB `watchlist` + `subscribers` 完整鏡射回本地 sqlite（ADR-0005）。
   - **10:30 pipeline**：`sync-earnings` → `notify-earnings` → `daily-summary`，再上行**只搬本地快取**（`earnings_calendar` / `company_summaries` / `news`）到 DynamoDB。
-- **資料流**：Telegram 輸入 → DynamoDB（權威）→ 本地 mirror（每日 00:00）；本地快取 → DynamoDB（僅快取，每日 10:30）。細節見 `docs/local-daily-schedule.md`、`docs/decisions/0005-*.md`。
+- **資料流**：Telegram 輸入 → DynamoDB（權威）→ 本地 mirror（每日 00:00）；本地快取 → DynamoDB（僅快取，每日 10:30）。細節見 `docs/local-daily-schedule.md` 與 `docs/CHANGELOG.md`（`2026-07-24 — dynamodb-downsync`）。
 
 ### 這批「PR-2 期」實際交付（對照原計劃）
 - ✅ **PR-1**：DynamoDB 4 表 + `DynamoDBBackend` 補實作（#20），日期區間邊界測試 follow-up、inspection make targets + 本地排程調 10:30（#21）。
@@ -58,8 +58,8 @@
 - **重要**：schedule **維持 `DISABLED`**，故本 PR 對 production **無行為變更**，可獨立 deploy 無風險。
 - **不含**：SNS/alarm、schedule ENABLE、deploy。
 
-### PR-B — Observability + schedule ENABLE（走 `sprint` skill；go-live PR）✅ spec/contract/ADR 已出
-- **spec**：`docs/specs/observability-golive.md`；**contract**：`docs/contracts/observability-golive-sprint.md`；**方向決策**：`docs/decisions/0007-schedule-split-observability-golive.md`（ADR-0007，部分取代 ADR-0006 §5/§7）
+### PR-B — Observability + schedule ENABLE（走 `sprint` skill；go-live PR）✅ spec/contract 已出
+- **spec**：`docs/specs/observability-golive.md`；**contract**：`docs/contracts/observability-golive-sprint.md`；**方向決策**：見 `docs/CHANGELOG.md`（`2026-07-24 — observability-golive`）
 - **相依**：PR-A 合併（已在工作樹）。
 - **範圍（ADR-0007 定案）**：
   - **排程拆兩個**（同一 `SchedulerFunction`、Input payload 分流 mode）：`SyncSchedule` `cron(0 8 * * ? *)` `Asia/Taipei` `{"mode":"sync"}`（sync_earnings + news 抓取，Finnhub 寫 DynamoDB）；`NotifySchedule` `cron(0 10 * * ? *)` `Asia/Taipei` `{"mode":"notify"}`（財報通知 + 大盤摘要，讀庫→Groq→Telegram）。兩者 `State: ENABLED`。缺/未知 mode → handler fail-fast raise。
