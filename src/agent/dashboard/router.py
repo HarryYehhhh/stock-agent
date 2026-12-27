@@ -19,6 +19,14 @@ from agent.dashboard.service import (
     get_trace_detail,
     query_traces,
 )
+from agent.dashboard.tables_service import (
+    DEFAULT_LIMIT as TABLE_DEFAULT_LIMIT,
+    MAX_LIMIT as TABLE_MAX_LIMIT,
+    TableNotFoundError,
+    count_table_exact,
+    list_tables,
+    query_table_rows,
+)
 
 router = APIRouter()
 
@@ -27,6 +35,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 ALLOWED_ASSETS: dict[str, str] = {
     "styles.css": "text/css; charset=utf-8",
     "workflows.js": "application/javascript; charset=utf-8",
+    "tables.js": "application/javascript; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
 }
 
@@ -107,3 +116,56 @@ async def api_trace_detail(trace_id: str, chat_id: str | None = None) -> dict:
     if detail is None:
         raise HTTPException(status_code=404, detail="Trace not found")
     return detail
+
+
+@router.get("/api/tables")
+async def api_tables() -> dict:
+    try:
+        return list_tables()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Storage backend unavailable: {_truncate_error(str(exc))}",
+        ) from exc
+
+
+@router.get("/api/tables/{table_name}/count")
+async def api_table_count(table_name: str) -> dict:
+    try:
+        return count_table_exact(table_name)
+    except TableNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Storage backend unavailable: {_truncate_error(str(exc))}",
+        ) from exc
+
+
+@router.get("/api/tables/{table_name}/rows")
+async def api_table_rows(
+    table_name: str,
+    limit: int = Query(TABLE_DEFAULT_LIMIT, ge=1, le=TABLE_MAX_LIMIT),
+    cursor: str | None = None,
+    pk: str | None = None,
+    gsi_key: str | None = None,
+    q: str | None = None,
+) -> dict:
+    try:
+        return query_table_rows(
+            table_name,
+            limit=limit,
+            cursor=cursor,
+            pk=pk,
+            gsi_key=gsi_key,
+            q=q,
+        )
+    except TableNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Storage backend unavailable: {_truncate_error(str(exc))}",
+        ) from exc

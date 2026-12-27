@@ -25,6 +25,7 @@
   var state = {
     meta: null,
     offline: false,
+    activeView: "workflows",
     activeTask: "market_summary",
     selectedNodeId: null,
     traces: [],
@@ -1344,7 +1345,94 @@
       });
   }
 
+  function parseLocationHash() {
+    var raw = (window.location.hash || "").replace(/^#/, "");
+    if (raw === "tables") {
+      return { view: "tables", tableName: null };
+    }
+    if (raw.indexOf("tables/") === 0) {
+      var tbl = decodeURIComponent(raw.slice("tables/".length));
+      return { view: "tables", tableName: tbl || null };
+    }
+    return { view: "workflows", tableName: null };
+  }
+
+  function updateHash(hashValue) {
+    if (window.location.hash !== hashValue) {
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, "", hashValue);
+      } else {
+        window.location.hash = hashValue;
+      }
+    }
+  }
+
+  function switchView(view, tableName, updateUrl) {
+    var normalized = view === "tables" ? "tables" : "workflows";
+    state.activeView = normalized;
+
+    var wfView = byId("workflows-view");
+    var tblView = byId("tables-view");
+    var taskTabs = byId("task-tabs");
+    var wfTab = byId("view-tab-workflows");
+    var tblTab = byId("view-tab-tables");
+
+    if (normalized === "tables") {
+      wfView.classList.add("hidden");
+      taskTabs.classList.add("hidden");
+      tblView.classList.remove("hidden");
+      wfTab.classList.remove("active");
+      wfTab.setAttribute("aria-selected", "false");
+      tblTab.classList.add("active");
+      tblTab.setAttribute("aria-selected", "true");
+      if (updateUrl) {
+        updateHash(tableName ? "#tables/" + encodeURIComponent(tableName) : "#tables");
+      }
+      if (window.DataTableExplorer) {
+        window.DataTableExplorer.activate(tableName || null);
+      }
+    } else {
+      tblView.classList.add("hidden");
+      wfView.classList.remove("hidden");
+      taskTabs.classList.remove("hidden");
+      tblTab.classList.remove("active");
+      tblTab.setAttribute("aria-selected", "false");
+      wfTab.classList.add("active");
+      wfTab.setAttribute("aria-selected", "true");
+      if (updateUrl) {
+        updateHash("#workflows");
+      }
+      window.requestAnimationFrame(drawEdges);
+    }
+  }
+
   function bindEvents() {
+    byId("view-tab-workflows").addEventListener("click", function () {
+      switchView("workflows", null, true);
+    });
+    byId("view-tab-tables").addEventListener("click", function () {
+      switchView("tables", null, true);
+    });
+
+    window.addEventListener("hashchange", function () {
+      var parsed = parseLocationHash();
+      switchView(parsed.view, parsed.tableName, false);
+    });
+
+    if (window.DataTableExplorer && window.DataTableExplorer.configure) {
+      window.DataTableExplorer.configure({
+        onTableChange: function (tableName) {
+          if (state.activeView === "tables") {
+            updateHash("#tables/" + encodeURIComponent(tableName));
+          }
+        },
+        onOpenTrace: function (traceId, chatId) {
+          switchView("workflows", null, true);
+          selectTrace({ trace_id: traceId, chat_id: chatId || "" });
+        },
+      });
+    }
+
     byId("clear-trace-btn").addEventListener("click", clearSelectedTrace);
     byId("refresh-btn").addEventListener("click", function () {
       if (state.offline) {
@@ -1380,17 +1468,23 @@
       }
     });
 
-    // Keyboard shortcuts (P2): Esc clears trace selection; Left/Right cycles nodes
+    // Keyboard shortcuts: Esc closes JSON drawer or clears trace selection; Left/Right cycles nodes
     document.addEventListener("keydown", function (evt) {
       var tag = evt.target && evt.target.tagName ? evt.target.tagName.toLowerCase() : "";
       if (tag === "input" || tag === "select" || tag === "textarea") {
         return;
       }
       if (evt.key === "Escape") {
+        if (state.activeView === "tables") {
+          if (window.DataTableExplorer && window.DataTableExplorer.isDrawerOpen()) {
+            window.DataTableExplorer.closeDrawer();
+          }
+          return;
+        }
         if (state.selectedTraceDetail) {
           clearSelectedTrace();
         }
-      } else if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
+      } else if (state.activeView === "workflows" && (evt.key === "ArrowRight" || evt.key === "ArrowLeft")) {
         var ordered = getOrderedNodeIds(state.activeTask);
         if (ordered.length === 0) {
           return;
@@ -1407,7 +1501,9 @@
     });
 
     window.addEventListener("resize", function () {
-      window.requestAnimationFrame(drawEdges);
+      if (state.activeView === "workflows") {
+        window.requestAnimationFrame(drawEdges);
+      }
     });
   }
 
@@ -1419,6 +1515,10 @@
     renderInspector();
     renderReceipt();
     bindEvents();
+    var initial = parseLocationHash();
+    if (initial.view === "tables") {
+      switchView("tables", initial.tableName, false);
+    }
     bootstrapApi();
   }
 

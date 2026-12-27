@@ -36,6 +36,7 @@ _READ_ONLY_EXACT_PATHS = frozenset({
     "/workflows",
     "/api/meta",
     "/api/traces",
+    "/api/tables",
     "/health",
 })
 
@@ -53,7 +54,11 @@ def _is_read_only_allowed(method: str, path: str) -> bool:
         return False
     if path in _READ_ONLY_EXACT_PATHS:
         return True
-    if path.startswith("/workflows/assets/") or path.startswith("/api/traces/"):
+    if (
+        path.startswith("/workflows/assets/")
+        or path.startswith("/api/traces/")
+        or path.startswith("/api/tables/")
+    ):
         return True
     return False
 
