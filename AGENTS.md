@@ -87,7 +87,7 @@ See `.env.example`. Required keys: `GROQ_API_KEY`, `FINNHUB_API_KEY`, `TELEGRAM_
 
 開發任務預設走 `.agents/skills/` 下的 harness skills（文件骨架位於 `docs/`）：
 
-- **`feature` skill** (`.agents/skills/feature/SKILL.md`) — 方向已討論清楚的小功能、修 bug、補測試。流程：generator（實作 + 測試）→ evaluator（驗收 + QA report 寫入 `docs/qa-reports/`、追加 `docs/CHANGELOG.md`）。不自動 commit/PR。
+- **`feature` skill** (`.agents/skills/feature/SKILL.md`) — 方向已討論清楚的小功能、修 bug、補測試。流程：generator（實作 + 測試）→ evaluator（驗收 + QA report 寫入 `docs/qa-reports/`、CHANGELOG 碎片寫入 `docs/changelog.d/`，合併進 `main` 後自動彙整至 `docs/CHANGELOG.md`）。不自動 commit/PR。
 - **`sprint` skill** (`.agents/skills/sprint/SKILL.md`) — 新功能或需要 spec/contract 的大改動。流程：planner（`docs/specs/` + `docs/contracts/`，必要時 ADR）→ generator → evaluator → 自動 commit、push、開 PR。
 - 只有純問答、trivial 一行修改、或使用者明確要求直接改時才跳過 harness。
 - 開 PR 時一律掛 `auto-merge` label：checks 全綠後 Auto Merge workflow 會自動 squash merge，並 dispatch deploy workflow 完成部署（GITHUB_TOKEN 的 merge push 不會觸發 push workflow，deploy 靠 dispatch 補上）。

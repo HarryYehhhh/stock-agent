@@ -2,7 +2,7 @@
 
 Harness 執行記錄。**最新的在上面**（reverse chronological）。
 
-每條由 planner / evaluator 在自己跑完後追加，main Codex 不直接寫。
+每條由各 PR 寫入獨立碎片檔 `docs/changelog.d/<YYYY-MM-DD>-<slug>.md`（詳見 `docs/changelog.d/README.md`），合併進 `main` 後由 GitHub Actions 自動彙整至本檔（`<!-- 新條目從這裡開始 -->` 正下方）並刪除已彙整碎片檔，避免多 PR 並行修改衝突。
 格式：
 ```
 ## YYYY-MM-DD hh:mm — <sprint 或 feature> — <agent> — <一句話結果>

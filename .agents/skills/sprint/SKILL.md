@@ -19,7 +19,7 @@ description: >-
 3. **架構決策記錄（若有需要）**：
    - 若涉及資料庫 schema、新架構模組或外部依賴調整，建立 `docs/decisions/XXXX-<decision-name>.md` 並更新 `docs/decisions/README.md`。
 4. **追加 CHANGELOG**：
-   - 在 [docs/CHANGELOG.md](file:///Users/yehhungwei/stock-agent/docs/CHANGELOG.md) 最上方追加 Planner 階段記錄（標註 spec/contract/ADR 連結與決策摘要）。
+   - 在 `docs/changelog.d/<YYYY-MM-DD>-<sprint-name>-planner.md` 寫入 Planner 階段碎片檔（標註 spec/contract/ADR 連結與決策摘要；合併進 `main` 後自動彙整至 `docs/CHANGELOG.md`）。
 
 ### Phase 2: Generator（實作與單元/整合測試）
 
@@ -46,7 +46,7 @@ description: >-
 2. **產出 QA Report**：
    - 在 `docs/qa-reports/<sprint-name>.md` 寫入完整 QA 報告。
 3. **追加 CHANGELOG**：
-   - 在 [docs/CHANGELOG.md](file:///Users/yehhungwei/stock-agent/docs/CHANGELOG.md) 最上方追加 Evaluator 階段記錄。
+   - 在 `docs/changelog.d/<YYYY-MM-DD>-<sprint-name>-evaluator.md` 寫入 Evaluator 階段碎片檔（合併進 `main` 後自動彙整至 `docs/CHANGELOG.md`）。
 4. **Git Commit & Open PR**：
    - 提交 commit，push 至遠端分支。
    - 建立 PR 並加上 `auto-merge` label（CI checks 全綠後自動 squash merge 並 dispatch deploy）。
