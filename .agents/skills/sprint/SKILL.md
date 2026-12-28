@@ -46,6 +46,5 @@ description: >-
    - 在 `docs/qa-reports/<sprint-name>.md` 寫入完整 QA 報告。
 3. **追加 CHANGELOG**：
    - 在 `docs/changelog.d/<YYYY-MM-DD>-<sprint-name>-evaluator.md` 寫入 Evaluator 階段碎片檔（合併進 `main` 後自動彙整至 `docs/CHANGELOG.md`）；只記錄改動原因、主要變更與方案取捨，詳細測試數據留在 QA Report。
-4. **Git Commit & Open PR**：
-   - 提交 commit，push 至遠端分支。
-   - 建立 PR 並加上 `auto-merge` label（CI checks 全綠後自動 squash merge 並 dispatch deploy）。
+4. **交付上線（`ship`）**：
+   - 驗收通過後交由 `ship` skill（`.agents/skills/ship/SKILL.md`）執行安全檢查、建分支、逐檔 Conventional Commit、push、開立掛 `auto-merge` label 的 PR，並接棒 `ci-watcher` 追蹤直到自動合併與完成 AWS 部署上線。

@@ -48,4 +48,4 @@ description: >-
    - 決策：（選填；僅在涉及架構或方案取捨時填寫，2~3 句講清楚前因後果與代價）
    - 備註：為什麼有這次改動、主要變更摘要與後續工作（若有）
    ```
-4. **交付**：Feature workflow 預設不自動 commit 或開 PR，留待開發者檢視。
+4. **交付**：Feature workflow 預設不自動 commit 或開 PR，留待開發者檢視；待使用者確認要交付上線後，呼叫 `ship` skill（`.agents/skills/ship/SKILL.md`）完成建分支、逐檔 commit、開 `auto-merge` PR 並接棒 `ci-watcher` 自動部署上線。
