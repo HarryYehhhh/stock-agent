@@ -91,7 +91,7 @@ See `.env.example`. Required keys: `GROQ_API_KEY`, `FINNHUB_API_KEY`, `TELEGRAM_
 - **`sprint` skill** (`.agents/skills/sprint/SKILL.md`) — 新功能或需要 spec/contract 的大改動。流程：planner（`docs/specs/` + `docs/contracts/`，架構或方案取捨直接記於 CHANGELOG 碎片檔 `- 決策：` 欄位）→ generator → evaluator → 自動 commit、push、開 PR。
 - 只有純問答、trivial 一行修改、或使用者明確要求直接改時才跳過 harness。
 - 開 PR 時一律掛 `auto-merge` label：checks 全綠後 Auto Merge workflow 會自動 squash merge，並 dispatch deploy workflow 完成部署（GITHUB_TOKEN 的 merge push 不會觸發 push workflow，deploy 靠 dispatch 補上）。
-- **實作與驗證一律經 feature/sprint skill dispatch 的 generator/evaluator**，不要直接派其他 agent 執行開發任務。專屬的 `infra-engineer`（部署執行、部署後驗證）與 `monitoring-engineer`（線上診斷、observability 設計）只負責 harness 之外的維運工作；它們發現需要改 code 或 IaC 時，回到 harness 流程處理。
+- **實作與驗證一律經 feature/sprint skill dispatch 的 generator/evaluator**，不要直接派其他 agent 執行開發任務。專屬的 `ship`（建分支、逐檔 Conventional Commit、開 `auto-merge` PR 並銜接部署）、`ci-watcher`（PR 推送後的 GitHub Actions CI 監看、安全邊界內修復重推與 merge/deploy 結果回報）、`infra-engineer`（部署執行、部署後驗證）與 `monitoring-engineer`（線上診斷、observability 設計）只負責 harness 之外的交付與維運工作；它們發現需要改核心業務邏輯或 IaC 時，回到 harness 流程處理。
 
 ## Deployment & Ops
 
